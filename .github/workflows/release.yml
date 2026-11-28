@@ -1,0 +1,185 @@
+name: Build Windows release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "版本号，不带 v（例如 1.5.0），必须与源码中的版本一致"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "release-${{ github.event_name }}-${{ inputs.version || github.ref_name }}"
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    name: Build and publish portable ZIP
+    runs-on: windows-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install uv and Python
+        uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+          enable-cache: true
+          cache-dependency-glob: "uv.lock"
+
+      - name: Resolve and validate release version
+        id: release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          if ($env:EVENT_NAME -eq "push") {
+            if (-not $env:REF_NAME.StartsWith("v")) {
+              throw "标签必须以 v 开头，例如 v1.5.0。"
+            }
+            $candidate = $env:REF_NAME
+          }
+          else {
+            $candidate = $env:INPUT_VERSION
+          }
+          $output = & uv run --no-project python scripts/check_release_contract.py `
+            --version "$candidate" --print-version
+          if ($LASTEXITCODE -ne 0) {
+            throw "发布版本或仓库发布契约校验失败。"
+          }
+          $version = ($output | Select-Object -Last 1).Trim()
+          if ([string]::IsNullOrWhiteSpace($version)) {
+            throw "没有从发布契约检查中得到版本号。"
+          }
+
+          & gh api "repos/$env:GH_REPO" --jq .full_name | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "无法读取仓库 $env:GH_REPO。请检查 GH_TOKEN 权限或仓库访问配置。"
+          }
+
+          $tag = "v$version"
+          $tagRefErrorFile = Join-Path $env:RUNNER_TEMP "release-tag-ref-$([guid]::NewGuid().ToString('N')).err"
+          & gh api "repos/$env:GH_REPO/git/ref/tags/$tag" --jq .ref 2>$tagRefErrorFile | Out-Null
+          $tagRefExit = $LASTEXITCODE
+          $tagRefError = if (Test-Path -LiteralPath $tagRefErrorFile) {
+            Get-Content -LiteralPath $tagRefErrorFile -Raw
+          }
+          else {
+            ""
+          }
+          if ($tagRefExit -eq 0) {
+            $tagCommitErrorFile = Join-Path $env:RUNNER_TEMP "release-tag-commit-$([guid]::NewGuid().ToString('N')).err"
+            $tagCommit = & gh api "repos/$env:GH_REPO/commits/$tag" --jq .sha 2>$tagCommitErrorFile
+            $tagCommitExit = $LASTEXITCODE
+            $tagCommitError = if (Test-Path -LiteralPath $tagCommitErrorFile) {
+              Get-Content -LiteralPath $tagCommitErrorFile -Raw
+            }
+            else {
+              ""
+            }
+            if ($tagCommitExit -ne 0) {
+              throw "tag $tag 存在，但无法查询其实际 commit：$tagCommitError"
+            }
+            $tagCommit = ($tagCommit | Select-Object -Last 1).Trim()
+            if ([string]::IsNullOrWhiteSpace($tagCommit)) {
+              throw "tag $tag 存在，但 GitHub API 没有返回 commit SHA。"
+            }
+            if ($tagCommit -ne $env:GITHUB_SHA) {
+              throw "tag $tag 指向 $tagCommit，但当前构建提交是 $env:GITHUB_SHA。拒绝发布错误提交。"
+            }
+            $tagExists = "true"
+          }
+          else {
+            if ($tagRefError -notmatch '(?i)(?:\(HTTP\s+404\)|HTTP(?:/[0-9.]+)?\s+404\b)') {
+              throw "查询 tag $tag 失败，且不是明确的 HTTP 404：$tagRefError"
+            }
+            if ($env:EVENT_NAME -eq "push") {
+              throw "tag push 事件报告 tag $tag 不存在，拒绝继续。"
+            }
+            $tagExists = "false"
+          }
+
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "version=$version" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag=$tag" -Encoding utf8
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "tag_exists=$tagExists" -Encoding utf8
+          Write-Host "Release version: $version; tag exists: $tagExists"
+
+      - name: Install build dependencies
+        shell: pwsh
+        run: uv sync --frozen --group build
+
+      - name: Build and self-test portable release
+        shell: pwsh
+        run: uv run --frozen --group build python packaging/build_exe.py --portable-zip
+
+      - name: Verify release archive and checksum
+        shell: pwsh
+        env:
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          uv run --frozen --group build python scripts/check_release_contract.py `
+            --version "$env:RELEASE_VERSION" --verify-artifacts
+
+      - name: Publish GitHub Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.release.outputs.version }}
+          TAG_EXISTS: ${{ steps.release.outputs.tag_exists }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $false
+          $zip = "dist/GOH_Mod_Workbench_v$($env:RELEASE_VERSION)_Portable.zip"
+          $checksum = "$zip.sha256"
+          foreach ($asset in @($zip, $checksum)) {
+            if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
+              throw "发布资产不存在：$asset"
+            }
+          }
+
+          $title = "GOH Mod Workbench v$($env:RELEASE_VERSION)"
+          $notes = @"
+          Windows x64 portable release for GOH Mod Workbench v$($env:RELEASE_VERSION).
+
+          Download both the portable ZIP and its SHA-256 file. Extract the complete folder before running the EXE.
+
+          Release tag: $env:RELEASE_TAG
+          Source commit: $env:GITHUB_SHA
+          "@
+
+          & gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
+          $releaseExists = $LASTEXITCODE -eq 0
+          if ($releaseExists) {
+            throw "Release $env:RELEASE_TAG 已存在。拒绝覆盖已发布资产；请发布新补丁版本，或按文档人工处理未完成的 Release。"
+          }
+          elseif ($env:EVENT_NAME -eq "push" -or $env:TAG_EXISTS -eq "true") {
+            & gh release create $env:RELEASE_TAG $zip $checksum `
+              --verify-tag --title $title --notes $notes
+          }
+          else {
+            & gh release create $env:RELEASE_TAG $zip $checksum `
+              --target $env:GITHUB_SHA --title $title --notes $notes
+          }
+          if ($LASTEXITCODE -ne 0) {
+            throw "GitHub Release 创建失败。"
+          }
+          Write-Host "Published $env:RELEASE_TAG with $zip and $checksum."

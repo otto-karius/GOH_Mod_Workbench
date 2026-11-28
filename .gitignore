@@ -1,0 +1,18 @@
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.hypothesis/
+.coverage
+htmlcov/
+# Build and release packages are uploaded to GitHub Releases, not committed.
+build/
+dist/
+data/
+# Evidence JSON and screenshots may be source material; runtime app data is not.
+docs/evidence/**/appdata/
+pytest-of-*/
+*.log
+
