@@ -1,6 +1,6 @@
 # GOH Mod Workbench
 
-《战争号令：地狱之门》（*Call to Arms - Gates of Hell*）一站式模组管理、冲突排查与存档诊断工具（Windows 10/11 x64，当前版本 `v1.5.0`）。
+《战争号令：地狱之门》（*Call to Arms - Gates of Hell: Ostfront*）一站式模组管理、冲突排查与存档诊断工具（Windows 10/11 x64，当前版本 `v1.5.0`）。
 
 ## 核心功能
 
