@@ -12,6 +12,13 @@ APP_DIR_NAME: Final = "GOHModWorkbench"
 STEAM_APP_ID: Final = "400750"
 STEAM_APP_ID_INT: Final = 400750
 STEAM_WORKSHOP_URL: Final = "https://steamcommunity.com/sharedfiles/filedetails/?id={workshop_id}"
+GITHUB_REPO_OWNER: Final = "otto-karius"
+GITHUB_REPO_NAME: Final = "GOH_Mod_Workbench"
+GITHUB_REPO: Final = f"{GITHUB_REPO_OWNER}/{GITHUB_REPO_NAME}"
+GITHUB_RELEASES_API_URL: Final = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+GITHUB_RELEASES_PAGE_URL: Final = f"https://github.com/{GITHUB_REPO}/releases"
+UPDATE_REQUEST_TIMEOUT_SECONDS: Final = 10.0
+IGNORED_LOCAL_SYSTEM_DIRS: Final[frozenset[str]] = frozenset({"tools"})
 
 GAME_PROCESS_NAMES: Final[tuple[str, ...]] = (
     "call_to_arms.exe",
@@ -181,13 +188,16 @@ LOG_DIAGNOSTIC_RULES: Final[tuple[LogDiagnosticRule, ...]] = (
         level="critical",
         patterns=(
             r"Unknown bitmap",
+            r"Unknown texture",
+            r"Can't load texture",
+            r"Unknown mesh",
             r"Can't put armor",
             r"register:entity",
             r"Link failed",
         ),
         title="实体、兵牌或资源链接错误",
-        detail="兵牌路径、格式、护甲定义或地图实体 OID 可能不合法。",
-        suggestion="核对 TGA 兵牌、护甲定义与实体注册。",
+        detail="兵牌路径、贴图/模型格式、护甲定义或地图实体 OID 可能不合法。",
+        suggestion="核对 TGA 兵牌、贴图/模型路径、护甲定义与实体注册。",
     ),
     LogDiagnosticRule(
         rule_id="dynamic-campaign-crash",
@@ -218,10 +228,65 @@ LOG_DIAGNOSTIC_RULES: Final[tuple[LogDiagnosticRule, ...]] = (
     LogDiagnosticRule(
         rule_id="disabled-missing-mod",
         level="critical",
-        patterns=(r"模组.*已关闭：未安装",),
+        patterns=(
+            r"模组.*已关闭：未安装",
+            r"Mod\s+.*disabled.*not\s+installed",
+            r"options/mods/unknown_warning",
+        ),
         title="模组因未安装而停用候选",
         detail="日志报告某模组未安装并已关闭；需连接完整 engine token 与安装记录。",
         suggestion="核对存档/列表引用和当前安装目录中的精确 Mod 来源。",
+    ),
+    LogDiagnosticRule(
+        rule_id="gpu-dxgi-device-error",
+        level="critical",
+        patterns=(
+            r"DXGI_ERROR_DEVICE_REMOVED",
+            r"DXGI_ERROR_DEVICE_HUNG",
+            r"DXGI_ERROR_DEVICE_RESET",
+            r"D3D11.*device\s+removed",
+        ),
+        title="显卡驱动或 DirectX 设备丢失",
+        detail="日志出现 DXGI/D3D11 设备移除或挂起，通常关联显卡超频、驱动 TDR 或显存耗尽。",
+        suggestion="建议降低抗锯齿/阴影、关闭第三方覆盖层、清理 shader_cache 并排查显卡驱动。",
+    ),
+    LogDiagnosticRule(
+        rule_id="out-of-memory",
+        level="critical",
+        patterns=(
+            r"E_OUTOFMEMORY",
+            r"Out of memory",
+            r"Not enough memory",
+            r"std::bad_alloc",
+        ),
+        title="内存或显存耗尽",
+        detail="引擎申请内存或显存失败，大型模组高画质并发加载时高发。",
+        suggestion="降低贴图质量或关闭高占用后台程序，检查虚拟内存与显卡显存。",
+    ),
+    LogDiagnosticRule(
+        rule_id="gem-script-syntax-error",
+        level="critical",
+        patterns=(
+            r"Unexpected EOF",
+            r"Expected ['\"]?\}",
+            r"Syntax error",
+            r"Unknown token",
+        ),
+        title="GEM 脚本语法解析错误",
+        detail="模组 .set/.inc 文件存在括号不匹配、引号未闭合或非法词法标记。",
+        suggestion="前往「冲突 → 静态检查」对激活模组执行脚本语法体检。",
+    ),
+    LogDiagnosticRule(
+        rule_id="missing-file-or-include",
+        level="critical",
+        patterns=(
+            r"File not found",
+            r"Can't open file",
+            r"include.*not found",
+        ),
+        title="缺失脚本、资源文件或 include 目标",
+        detail="引擎无法找到指定路径的文件，可能因模组文件损坏、缺少前置或大小写/路径拼写错误。",
+        suggestion="核对报错文件名并检查前置依赖是否齐全且排在前方。",
     ),
     LogDiagnosticRule(
         rule_id="disabled-version-mismatch",

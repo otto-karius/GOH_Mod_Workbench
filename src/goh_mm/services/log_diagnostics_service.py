@@ -60,6 +60,7 @@ from goh_mm.services.diagnostics_models import (
     DiagnosticFinding,
     DiagnosticsIssue,
     DiagnosticsReport,
+    MountedModsComparison,
     RenderSettings,
     SaveBaselineSource,
     SaveBindingDifference,
@@ -74,10 +75,15 @@ MAX_DIAGNOSTIC_EXCERPT_CHARS = 16_000
 _LEVEL_ORDER: dict[str, int] = {"critical": 0, "warning": 1, "noise": 2}
 _REFERENCE_PATTERNS = (
     re.compile(
-        r"(?:pattern not found|define not found|Unknown curve)\s*[:=]?\s*[\"']?([^\s\"']+)",
+        r"(?:pattern not found|define not found|Unknown curve|Unknown bitmap|"
+        r"Unknown texture|Can't load texture|Unknown mesh|File not found|Can't open file)"
+        r"\s*[:=]?\s*[\"']?([^\s\"']+)",
         re.IGNORECASE,
     ),
-    re.compile(r'["\']([^"\']+\.(?:inc|set|pattern|presets|curve))["\']', re.IGNORECASE),
+    re.compile(
+        r'["\']([^"\']+\.(?:inc|set|pattern|presets|curve|dds|tga|png|ply|mdl|def|ebm))["\']',
+        re.IGNORECASE,
+    ),
 )
 _COMMON_INJECTOR_NAMES = frozenset(
     {
@@ -122,6 +128,22 @@ _CRASH_GUI_STACK = re.compile(
 _CRASH_VERSION_HEADER = re.compile(
     r"(?:Product:\s*)?CALL TO ARMS\s*-\s*GATES OF HELL\s*-\s*v\d+(?:\.\d+)+",
     re.IGNORECASE,
+)
+_CRASH_CALL_STACK = re.compile(r"^\s*>+\s*(.+)$")
+_LOG_MOD_APPLIED = re.compile(r"Mod\s+['\"]([^'\"]+)['\"]\s+applied", re.IGNORECASE)
+_LOG_MOD_ACTIVATE = re.compile(r"Mod:\s*activate\s+mod\s+([^\s(]+)", re.IGNORECASE)
+_LOG_MOUNT_WORKSHOP = re.compile(
+    r"Mount\s+package\s+.*?workshop[\\/]content[\\/]400750[\\/](\d+)[\\/]",
+    re.IGNORECASE,
+)
+_VFS_LOOKUP_RULE_IDS = frozenset(
+    {
+        "missing-civilian-define",
+        "missing-reference",
+        "entity-or-bitmap-error",
+        "missing-file-or-include",
+        "gem-script-syntax-error",
+    }
 )
 _DEPENDENCY_RULE_IDS = frozenset(
     {
@@ -244,10 +266,12 @@ def _crash_segments(lines: Sequence[str]) -> tuple[tuple[int, Sequence[str]], ..
 
 
 def _extract_crash_evidence(path: Path, lines: Sequence[str]) -> tuple[CrashEvidence, ...]:
-    """从每个异常/启动段提取通用崩溃证据及真实物理行号。"""
+    """从每个异常/启动段提取通用崩溃证据、调用栈与核心错误上下文。"""
     evidence: list[CrashEvidence] = []
     for start, segment in _crash_segments(lines):
         matched: list[CrashEvidenceLine] = []
+        matched_line_numbers: set[int] = set()
+        termination_offsets: list[int] = []
         has_crash_anchor = False
         for offset, line in enumerate(segment):
             kind: CrashEvidenceKind | None = None
@@ -257,21 +281,44 @@ def _extract_crash_evidence(path: Path, lines: Sequence[str]) -> tuple[CrashEvid
             elif _CRASH_TERMINATION.search(line):
                 kind = "termination"
                 has_crash_anchor = True
+                termination_offsets.append(offset)
             elif _CRASH_ACCESS_VIOLATION.search(line):
                 kind = "access_violation"
                 has_crash_anchor = True
             elif _CRASH_GUI_STACK.match(line):
                 kind = "gui_stack"
+            elif _CRASH_CALL_STACK.match(line):
+                kind = "call_stack"
             elif _CRASH_VERSION_HEADER.search(line):
                 kind = "version_header"
             if kind is not None:
+                phys_line = start + offset + 1
                 matched.append(
                     CrashEvidenceLine(
                         kind=kind,
-                        line_number=start + offset + 1,
+                        line_number=phys_line,
                         raw_text=line.rstrip("\r\n"),
                     )
                 )
+                matched_line_numbers.add(phys_line)
+        if has_crash_anchor and termination_offsets:
+            for term_offset in termination_offsets:
+                ctx_start = max(0, term_offset - 2)
+                ctx_end = min(len(segment), term_offset + 5)
+                for ctx_offset in range(ctx_start, ctx_end):
+                    raw_ctx = segment[ctx_offset].rstrip("\r\n")
+                    phys_line = start + ctx_offset + 1
+                    if not raw_ctx.strip() or phys_line in matched_line_numbers:
+                        continue
+                    matched.append(
+                        CrashEvidenceLine(
+                            kind="error_context",
+                            line_number=phys_line,
+                            raw_text=raw_ctx,
+                        )
+                    )
+                    matched_line_numbers.add(phys_line)
+            matched.sort(key=lambda item: item.line_number)
         if not has_crash_anchor:
             if (
                 matched
@@ -716,7 +763,7 @@ def _lookup_suspects(
         "indexed_match",
     ],
 ]:
-    if index is None or rule.rule_id not in {"missing-civilian-define", "missing-reference"}:
+    if index is None or rule.rule_id not in _VFS_LOOKUP_RULE_IDS:
         return (), "not_requested"
     terms = _extract_reference_terms(text)
     matched: list[ModRef] = []
@@ -1145,6 +1192,54 @@ def _restore_verified_backup(
     return restored == expected, tuple(preserved)
 
 
+def _extract_mounted_mods_from_log(lines: Sequence[str]) -> tuple[str, ...]:
+    """从 game.log 最后一个启动段解析引擎实际加载/挂载的 Mod token 列表。"""
+    if not lines:
+        return ()
+    # 反向定位最后一次非异常边界（即最近一次游戏启动段起点），避免被 *** Exception *** 截断
+    session_start = 0
+    for idx in range(len(lines) - 1, -1, -1):
+        line = lines[idx]
+        if _DIAGNOSTIC_BOUNDARY.match(line) and not _EXCEPTION_MARKER.match(line):
+            session_start = idx
+            break
+    last_segment = lines[session_start:]
+    tokens: list[str] = []
+    for line in last_segment:
+        for pattern in (_LOG_MOD_APPLIED, _LOG_MOD_ACTIVATE):
+            match = pattern.search(line)
+            if match:
+                raw_token = match.group(1).strip()
+                if raw_token:
+                    canonical = _canonical_token(raw_token)
+                    if canonical not in tokens:
+                        tokens.append(canonical)
+        mount_match = _LOG_MOUNT_WORKSHOP.search(line)
+        if mount_match:
+            canonical = f"mod_{mount_match.group(1)}:0"
+            if canonical not in tokens:
+                tokens.append(canonical)
+    return tuple(tokens)
+
+
+def _build_mounted_comparison(
+    log_tokens: tuple[str, ...],
+    baseline_tokens: tuple[str, ...] | None,
+) -> MountedModsComparison | None:
+    if not log_tokens or baseline_tokens is None:
+        return None
+    canonical_options = _canonical_tokens(baseline_tokens)
+    log_set = set(log_tokens)
+    opt_set = set(canonical_options)
+    return MountedModsComparison(
+        log_tokens=log_tokens,
+        options_tokens=canonical_options,
+        matches_current_options=(log_tokens == canonical_options),
+        only_in_log=tuple(tok for tok in log_tokens if tok not in opt_set),
+        only_in_options=tuple(tok for tok in canonical_options if tok not in log_set),
+    )
+
+
 class LogDiagnosticsService:
     """按规则库扫描日志，并执行受保护的缓存备份清理。"""
 
@@ -1272,6 +1367,7 @@ class LogDiagnosticsService:
         active_tokens: Sequence[str] | None = None,
         save_reports: Sequence[SaveModReport] = (),
         index: DiagnosticsIndex | None = None,
+        steam_shader_cache_dir: Path | None = None,
     ) -> DiagnosticsReport:
         """扫描日志，并以显式当前配置和完整 catalogue 关联可选存档报告。"""
         root = Path(docs_root)
@@ -1307,6 +1403,7 @@ class LogDiagnosticsService:
             baseline_source=baseline_source,
         )
         dependency_cache: dict[str, DependencyDiagnosticEvidence] = {}
+        mounted_log_tokens: tuple[str, ...] = ()
         game_log = root / "log" / "game.log"
         log_paths: list[Path] = []
         if game_log.is_file():
@@ -1328,6 +1425,8 @@ class LogDiagnosticsService:
             except OSError as exc:
                 issues.append(DiagnosticsIssue(path, "log_unreadable", f"读取日志失败：{exc}"))
                 continue
+            if path == game_log:
+                mounted_log_tokens = _extract_mounted_mods_from_log(lines)
             crash_evidence.extend(_extract_crash_evidence(path, lines))
             for rule in self.rules:
                 patterns = _compile_rule(rule)
@@ -1445,6 +1544,14 @@ class LogDiagnosticsService:
         )
         if cache_issue is not None:
             issues.append(cache_issue)
+        steam_cache_info: CacheInfo | None = None
+        if steam_shader_cache_dir is not None:
+            steam_cache_info, _steam_issue = _cache_info(
+                Path(steam_shader_cache_dir),
+                size_threshold=self.cache_size_warning_bytes,
+                age_days=self.cache_age_warning_days,
+            )
+        mounted_comparison = _build_mounted_comparison(mounted_log_tokens, baseline_tokens)
         third_party = _third_party_files(game_root)
         findings.extend(_cache_warning_findings(cache_info, third_party))
         findings.extend(
@@ -1472,6 +1579,8 @@ class LogDiagnosticsService:
             issues=tuple(issues),
             scanned_at=int(time.time()),
             crash_evidence=tuple(crash_evidence),
+            mounted_comparison=mounted_comparison,
+            steam_shader_cache=steam_cache_info,
         )
 
     @staticmethod

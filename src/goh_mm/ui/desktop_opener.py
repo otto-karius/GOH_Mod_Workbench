@@ -7,6 +7,7 @@ import os
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from PySide6.QtCore import QThread, QUrl
 from PySide6.QtGui import QDesktopServices
@@ -103,8 +104,8 @@ class DesktopOpener:
             try:
                 self._startfile(target)
                 return None
-            except OSError as exc:
-                last_exc = exc
+            except (OSError, ValueError) as exc:
+                last_exc = exc if isinstance(exc, OSError) else OSError(str(exc))
                 if as_local_file:
                     # 当原生 ShellExecute 关联或上下文异常时尝试直接启动 explorer.exe
                     try:
@@ -230,6 +231,23 @@ class DesktopOpener:
             return OpenResult(ok=True, target=web_url)
         logger.error("浏览器打开创意工坊失败 %s：%s", wid, web_err)
         return OpenResult(ok=False, target=web_url, error=web_err)
+
+    def open_web_url(self, url: str) -> OpenResult:
+        """在 GUI 主线程通过默认浏览器打开受白名单保护的 HTTPS 链接。"""
+        self.ensure_gui_thread()
+        cleaned = url.strip()
+        parsed = urlsplit(cleaned)
+        has_bad_char = any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned)
+        if parsed.scheme != "https" or not parsed.netloc or has_bad_char:
+            detail = f"仅允许打开安全的 https:// 网页链接：{url!r}"
+            logger.warning("拒绝打开非 HTTPS 外部链接：%s", detail)
+            return OpenResult(ok=False, target=url, error=detail)
+        error = self._dispatch_target(cleaned, as_local_file=False)
+        if error is None:
+            logger.info("已通过浏览器打开外部链接：%s", cleaned)
+            return OpenResult(ok=True, target=cleaned)
+        logger.error("浏览器打开外部链接失败 %s：%s", cleaned, error)
+        return OpenResult(ok=False, target=cleaned, error=error)
 
 
 __all__ = ["DesktopOpener", "OpenResult", "resolve_workshop_id"]

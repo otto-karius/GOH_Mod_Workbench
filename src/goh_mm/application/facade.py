@@ -10,6 +10,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import replace
 from pathlib import Path
 
+from goh_mm import __version__ as APP_VERSION
 from goh_mm.application.state import (
     ActiveEntry,
     ActiveState,
@@ -50,6 +51,7 @@ from goh_mm.core.models import (
     ShareCodeImportResult,
     SteamDiscoveryResult,
     UiSettings,
+    UpdateSettings,
     VersionCompat,
     VfsConflict,
     VfsDiff,
@@ -76,6 +78,12 @@ from goh_mm.services.options_service import (
 )
 from goh_mm.services.preset_share_service import PresetShareService
 from goh_mm.services.save_inspector_service import SaveInspectorService
+from goh_mm.services.static_audit_service import (
+    StaticAuditDepth,
+    StaticAuditReport,
+    StaticAuditService,
+)
+from goh_mm.services.update_service import UpdateCheckResult, UpdateService
 from goh_mm.services.vfs_index_service import VfsIndexService
 from goh_mm.services.workbench_models import (
     ImportPreview,
@@ -325,6 +333,7 @@ class WorkbenchFacade:
         ui: UiSettings | None = None,
         launcher: LauncherSettings | None = None,
         safety: SafetySettings | None = None,
+        update: UpdateSettings | None = None,
         expected_revision: int | None = None,
     ) -> WorkbenchState:
         """只更新显式配置段；保留最新预设、草稿和其他未变配置。"""
@@ -338,6 +347,7 @@ class WorkbenchFacade:
                 ui=latest.ui if ui is None else ui,
                 launcher=latest.launcher if launcher is None else launcher,
                 safety=latest.safety if safety is None else safety,
+                update=latest.update if update is None else update,
             )
             self.config_service.save(updated)
             revision = self._state.revision + 1
@@ -363,6 +373,16 @@ class WorkbenchFacade:
                 issues=issues,
             )
             return self._state
+
+    def check_for_updates(
+        self,
+        *,
+        current_version: str = APP_VERSION,
+        service: UpdateService | None = None,
+    ) -> UpdateCheckResult:
+        """在只读状态下查询 GitHub Releases 最新版本（方案 A）。"""
+        checker = service or UpdateService()
+        return checker.check_latest(current_version=current_version)
 
     def update_window_geometry(
         self,
@@ -1195,7 +1215,13 @@ class WorkbenchFacade:
             progress=progress,
             cancel=cancel,
         )
-        conflicts = ConflictService(index).analyze(active_refs)
+        conflict_service = ConflictService(index)
+        conflicts = conflict_service.analyze(active_refs)
+        overlap_pairs = conflict_service.overlap_pairs(active_refs)
+        delete_rules = {
+            record.ref: record.delete_paths for record in records if record.delete_paths
+        }
+        delete_conflicts = conflict_service.analyze_deletes(active_refs, delete_rules)
         summary = self._conflict_summary(conflicts)
         with self._lock:
             if self._state.revision != start_revision:
@@ -1224,6 +1250,8 @@ class WorkbenchFacade:
                 severity_filter=selected_severity,
                 analyzed_at=int(time.time()),
                 stale=False,
+                delete_conflicts=delete_conflicts,
+                overlap_pairs=overlap_pairs,
             )
             index_state = IndexState(
                 status="partial" if any(result.removed for result in results) else "ready",
@@ -1262,6 +1290,49 @@ class WorkbenchFacade:
             matches[0],
             loser=loser,
             ignore_whitespace=ignore_whitespace,
+        )
+
+    def run_static_audit(
+        self,
+        *,
+        refs: Sequence[ModRef] | None = None,
+        depth: StaticAuditDepth = "quick",
+        progress_cb: Callable[[int, int], None] | None = None,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> StaticAuditReport:
+        """按需建立 VFS 索引并只读运行分层 Mod 静态检查。"""
+        with self._lock:
+            game_root = self._state.catalogue.game_root
+            docs_root = self._state.catalogue.docs_root
+            catalogue_records = self._state.catalogue.records
+            active_refs = self._state.active.draft_refs
+            target_refs = active_refs if refs is None else tuple(refs)
+        if game_root is None:
+            raise FacadeError("尚未定位游戏根目录，无法执行静态检查。")
+        record_by_ref_map = {record.ref: record for record in catalogue_records}
+        target_records = tuple(
+            record_by_ref_map[ref] for ref in target_refs if ref in record_by_ref_map
+        )
+        index_records_map = {record.ref: record for record in target_records}
+        for ref in active_refs:
+            if ref in record_by_ref_map:
+                index_records_map.setdefault(ref, record_by_ref_map[ref])
+        index = VfsIndexService(self.app_paths.vfs_index_file)
+        self._build_index(
+            index,
+            game_root=game_root,
+            docs_root=docs_root,
+            records=tuple(index_records_map.values()),
+            progress=progress_cb,
+            cancel=cancel_check,
+        )
+        return StaticAuditService(index).audit(
+            records=target_records,
+            all_catalogue_records=catalogue_records,
+            active_refs=active_refs,
+            depth=depth,
+            progress_cb=progress_cb,
+            cancel_check=cancel_check,
         )
 
     def scan_saves(
@@ -1414,6 +1485,17 @@ class WorkbenchFacade:
         if self.app_paths.vfs_index_file.is_file():
             index = VfsIndexService(self.app_paths.vfs_index_file)
         app_root = self.app_paths.data_dir.parent if self.app_paths.portable else None
+        steam_shader_cache_dir: Path | None = None
+        if workshop_root is not None:
+            # workshop_root 形如 <steamapps>/workshop/content/400750
+            candidate = workshop_root.parent.parent.parent / "shadercache" / "400750"
+            if candidate.is_dir():
+                steam_shader_cache_dir = candidate
+        elif game_root is not None:
+            # game_root 形如 <steamapps>/common/<installdir>
+            candidate = game_root.parent.parent / "shadercache" / "400750"
+            if candidate.is_dir():
+                steam_shader_cache_dir = candidate
         report = LogDiagnosticsService().scan(
             docs_root,
             options_path=options_path,
@@ -1424,6 +1506,7 @@ class WorkbenchFacade:
             available_records=available_records,
             save_reports=save_scan.reports,
             index=index,
+            steam_shader_cache_dir=steam_shader_cache_dir,
         )
         if not extra_issues:
             return report

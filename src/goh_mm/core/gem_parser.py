@@ -83,9 +83,21 @@ type GemNode = GemBlock | GemValue
 
 @dataclass(frozen=True, slots=True)
 class GemDocument:
-    """完整解析结果。"""
+    """完整解析结果（严格单根块）。"""
 
     root: GemBlock
+    nodes: tuple[GemNode, ...]
+    tokens: tuple[GemToken, ...]
+    text: str
+    source_bytes: bytes
+    byte_offsets: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class GemNodesDocument:
+    """允许顶层并列多块的完整解析结果（适用于 `mod.info` 等）。"""
+
+    blocks: tuple[GemBlock, ...]
     nodes: tuple[GemNode, ...]
     tokens: tuple[GemToken, ...]
     text: str
@@ -362,8 +374,35 @@ def parse_gem_bytes(data: bytes) -> GemDocument:
 
 
 def parse_gem_text(text: str) -> GemDocument:
-    """把文本编码为 UTF-8 后解析。"""
+    """把文本编码为 UTF-8 后解析（严格单根块）。"""
     return parse_gem_bytes(text.encode("utf-8"))
+
+
+def parse_gem_nodes_bytes(data: bytes) -> GemNodesDocument:
+    """按 UTF-8 解码并解析允许顶层并列多块的 GEM 文档。"""
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise GemEncodingError(f"GEM 文件必须为 UTF-8；无效字节位于偏移 {exc.start}。") from exc
+    lexer = _Lexer(text)
+    tokens = lexer.scan()
+    nodes = _Parser(tokens).parse()
+    blocks = tuple(node for node in nodes if isinstance(node, GemBlock))
+    if not nodes:
+        raise GemParseError(1, 1, "GEM 文件为空，缺少任何有效节点。")
+    return GemNodesDocument(
+        blocks=blocks,
+        nodes=nodes,
+        tokens=tokens,
+        text=text,
+        source_bytes=data,
+        byte_offsets=lexer.offsets,
+    )
+
+
+def parse_gem_nodes_text(text: str) -> GemNodesDocument:
+    """把文本编码为 UTF-8 后解析多顶层块 GEM 文档。"""
+    return parse_gem_nodes_bytes(text.encode("utf-8"))
 
 
 def direct_children(block: GemBlock, key: str) -> tuple[GemBlock, ...]:

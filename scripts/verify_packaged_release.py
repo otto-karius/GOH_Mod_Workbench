@@ -32,14 +32,11 @@ def main() -> int:
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
     root = Path(__file__).resolve().parents[1]
-    evidence_path = root / "docs/evidence/real-environment.json"
-    observed = (
-        json.loads(evidence_path.read_text(encoding="utf-8")) if evidence_path.is_file() else {}
+    observed = json.loads(
+        (root / "docs/evidence/real-environment.json").read_text(encoding="utf-8")
     )
     protected = [
-        Path(observed[key]).resolve()
-        for key in ("game_root", "workshop_root", "docs_root")
-        if key in observed
+        Path(observed[key]).resolve() for key in ("game_root", "workshop_root", "docs_root")
     ]
     sandbox, evidence, bundle = (
         args.sandbox.resolve(),
@@ -192,10 +189,10 @@ def main() -> int:
         real_config = replace(
             AppConfig.default(),
             paths=ConfigPaths(
-                game_path=protected[0] if len(protected) == 3 else fake_game,
-                workshop_path=protected[1] if len(protected) == 3 else fake_workshop,
-                docs_path=protected[2] if len(protected) == 3 else fake_docs,
-                active_profile_id="1000000001" if len(protected) == 3 else "offline",
+                game_path=protected[0],
+                workshop_path=protected[1],
+                docs_path=protected[2],
+                active_profile_id="1000000001",
             ),
             ui=replace(
                 AppConfig.default().ui,

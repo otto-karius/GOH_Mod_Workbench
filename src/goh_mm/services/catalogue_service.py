@@ -8,14 +8,16 @@ import time
 from collections.abc import Mapping
 from pathlib import Path
 
-from goh_mm.core.constants import LOCAL_MOD_DIRECTORY_ALLOWED_ASCII
+from goh_mm.core.constants import (
+    IGNORED_LOCAL_SYSTEM_DIRS,
+    LOCAL_MOD_DIRECTORY_ALLOWED_ASCII,
+)
 from goh_mm.core.exceptions import GemParseError
 from goh_mm.core.gem_markup import strip_gem_markup
 from goh_mm.core.gem_parser import (
     GemBlock,
     GemValue,
-    direct_children,
-    parse_gem_text,
+    parse_gem_nodes_text,
 )
 from goh_mm.core.models import (
     CatalogueDiagnostic,
@@ -30,8 +32,27 @@ from goh_mm.core.models import (
 )
 
 _SEMVER_PATTERN = re.compile(r"^\d+(?:\.\d+){0,3}$")
-_PREVIEW_NAMES = ("preview.jpg", "preview.png", "logo.jpg", "logo.png")
-_PREVIEW_SUFFIXES = frozenset({".jpg", ".png"})
+_PREVIEW_NAMES = (
+    "preview.jpg",
+    "preview.jpeg",
+    "preview.png",
+    "logo.jpg",
+    "logo.jpeg",
+    "logo.png",
+)
+_PREVIEW_SUFFIXES = frozenset({".jpg", ".jpeg", ".png"})
+_KNOWN_MOD_FIELD_KEYS = frozenset(
+    {
+        "name",
+        "desc",
+        "tags",
+        "require",
+        "mingameversion",
+        "maxgameversion",
+        "fileid",
+        "image",
+    }
+)
 
 
 def parse_version_tuple(value: str) -> tuple[int, ...] | None:
@@ -125,63 +146,96 @@ def suggest_valid_mod_folder_name(name: str) -> str:
     return suggestion.casefold()
 
 
-def _decode_mod_info(data: bytes) -> str:
-    try:
-        return data.decode("utf-8-sig")
-    except UnicodeDecodeError:
+def _decode_mod_info(data: bytes) -> tuple[str, str | None]:
+    """按 UTF-8(BOM) -> GB18030 -> CP1251/CP1252 -> UTF-8(replace) 顺序宽容解码 mod.info。"""
+    for encoding in ("utf-8-sig", "gb18030"):
         try:
-            return data.decode("gb18030")
-        except UnicodeDecodeError as exc:
-            raise GemParseError(1, 1, "mod.info 既不是 UTF-8 也不是 GB18030。") from exc
+            return data.decode(encoding), None
+        except UnicodeDecodeError:
+            continue
+    for encoding in ("cp1251", "cp1252"):
+        try:
+            text = data.decode(encoding)
+            return text, f"mod.info 使用非 UTF-8 编码（{encoding}），已自动兼容解码。"
+        except UnicodeDecodeError:
+            continue
+    return (
+        data.decode("utf-8", errors="replace"),
+        "mod.info 包含无法识别的字节序列，已使用替换字符降级解析。",
+    )
 
 
-def _field_values(block: GemBlock, key: str) -> tuple[str, ...]:
-    return tuple(value.value for child in direct_children(block, key) for value in child.values)
+def _field_values_from_blocks(blocks: tuple[GemBlock, ...], key: str) -> tuple[str, ...]:
+    folded = key.casefold()
+    return tuple(
+        value.value for block in blocks if block.key.casefold() == folded for value in block.values
+    )
 
 
 def parse_mod_info(data: bytes) -> ModInfo:
-    """解析 `mod.info`，兼容 BOM 与 GB18030 回退。"""
-    document = parse_gem_text(_decode_mod_info(data))
-    fields_block = document.root
-    if document.root.key.casefold() == "mod":
-        fields_block = document.root
+    """解析 `mod.info`，支持多顶层块（如 `{delete}`）、多编码回退与 `{image}` 字段。"""
+    text, decode_warning = _decode_mod_info(data)
+    document = parse_gem_nodes_text(text)
+    warnings: list[str] = [decode_warning] if decode_warning else []
 
-    names = _field_values(fields_block, "name")
+    mod_blocks = tuple(block for block in document.blocks if block.key.casefold() == "mod")
+    if mod_blocks:
+        primary_block = mod_blocks[0]
+        field_blocks = primary_block.children
+        extra_top_blocks = tuple(block for block in document.blocks if block is not primary_block)
+        anchor_token = primary_block.key_token
+        anchor_byte = primary_block.start_byte
+    elif document.blocks:
+        field_blocks = document.blocks
+        extra_top_blocks = ()
+        anchor_token = document.blocks[0].key_token
+        anchor_byte = document.blocks[0].start_byte
+        warnings.append("mod.info 缺少外层 {mod ...} 块，已按顶层平铺字段兼容解析。")
+    else:
+        raise GemParseError(1, 1, "mod.info 缺少有效的 GEM 块结构。")
+
+    names = _field_values_from_blocks(field_blocks, "name")
     if not names or not names[0].strip():
         raise GemParseError(
-            document.root.key_token.line,
-            document.root.key_token.column,
+            anchor_token.line,
+            anchor_token.column,
             "mod.info 缺少非空 name 字段。",
-            byte_offset=document.root.start_byte,
+            byte_offset=anchor_byte,
         )
-    descriptions = _field_values(fields_block, "desc")
-    tags_raw = _field_values(fields_block, "tags")
+    descriptions = _field_values_from_blocks(field_blocks, "desc")
+    tags_raw = _field_values_from_blocks(field_blocks, "tags")
     tags = tuple(
         dict.fromkeys(tag.strip() for value in tags_raw for tag in value.split(",") if tag.strip())
     )
     requires = tuple(
         dict.fromkeys(
             stripped
-            for value in _field_values(fields_block, "require")
+            for value in _field_values_from_blocks(field_blocks, "require")
             if (stripped := value.strip())
         )
     )
-    minimum_values = _field_values(fields_block, "minGameVersion")
-    maximum_values = _field_values(fields_block, "maxGameVersion")
-    file_id_values = _field_values(fields_block, "fileId")
+    minimum_values = _field_values_from_blocks(field_blocks, "minGameVersion")
+    maximum_values = _field_values_from_blocks(field_blocks, "maxGameVersion")
+    file_id_values = _field_values_from_blocks(field_blocks, "fileId")
+    image_values = _field_values_from_blocks(field_blocks, "image")
+    image = next((stripped for val in image_values if (stripped := val.strip())), None)
+
+    all_delete_blocks = tuple(
+        block for block in (*field_blocks, *extra_top_blocks) if block.key.casefold() == "delete"
+    )
+    delete_paths = tuple(
+        dict.fromkeys(
+            stripped
+            for block in all_delete_blocks
+            for value in block.values
+            if (stripped := value.value.strip())
+        )
+    )
+
     reserved_children = tuple(
         child
-        for child in fields_block.children
-        if child.key.casefold()
-        not in {
-            "name",
-            "desc",
-            "tags",
-            "require",
-            "mingameversion",
-            "maxgameversion",
-            "fileid",
-        }
+        for child in (*field_blocks, *extra_top_blocks)
+        if child.key.casefold() not in _KNOWN_MOD_FIELD_KEYS
     )
     reserved = tuple(
         (
@@ -200,11 +254,26 @@ def parse_mod_info(data: bytes) -> ModInfo:
         file_id=file_id_values[0] if file_id_values else None,
         reserved_fields=reserved,
         reserved_blocks=reserved_children,
+        delete_paths=delete_paths,
+        image=image,
+        parse_warnings=tuple(warnings),
     )
 
 
-def find_preview_image(folder: Path) -> Path | None:
-    """先查固定预览名，再按大小写无关文件名顺序选择根目录 JPG/PNG。"""
+def find_preview_image(folder: Path, declared_image: str | None = None) -> Path | None:
+    """优先使用 mod.info 声明的 `{image}`，再回退固定预览名与根目录 JPG/JPEG/PNG。"""
+    if declared_image:
+        cleaned = declared_image.strip().strip('"').lstrip("/\\")
+        if cleaned:
+            try:
+                folder_root = folder.resolve()
+                declared_path = (folder_root / cleaned).resolve()
+                declared_path.relative_to(folder_root)
+                if declared_path.is_file() and declared_path.suffix.casefold() in _PREVIEW_SUFFIXES:
+                    return declared_path
+            except (OSError, ValueError):
+                pass
+
     for name in _PREVIEW_NAMES:
         candidate = folder / name
         if candidate.is_file():
@@ -293,12 +362,27 @@ class CatalogueService:
             scanned_at=int(time.time()),
         )
 
+    @staticmethod
+    def _has_nested_mod_info(folder: Path) -> Path | None:
+        try:
+            for child in sorted(folder.iterdir(), key=lambda p: p.name.casefold()):
+                if child.is_dir() and (child / "mod.info").is_file():
+                    return child
+        except OSError:
+            return None
+        return None
+
     def _scan_local(
         self,
         folder: Path,
     ) -> tuple[ModRecord | None, list[CatalogueDiagnostic]]:
         diagnostics: list[CatalogueDiagnostic] = []
         ref = ModRef(ModSource.LOCAL, folder.name.casefold())
+        info_path = folder / "mod.info"
+        if not info_path.is_file() and folder.name.casefold() in IGNORED_LOCAL_SYSTEM_DIRS:
+            # 游戏自带官方工具目录（如 mods/tools）默认静默忽略，不视作异常模组
+            return None, diagnostics
+
         valid, issue = validate_local_mod_directory_name(folder.name)
         if not valid:
             diagnostics.append(
@@ -309,18 +393,31 @@ class CatalogueService:
                     ref=ref,
                 )
             )
-        info_path = folder / "mod.info"
         try:
             info = parse_mod_info(info_path.read_bytes())
         except FileNotFoundError:
-            diagnostics.append(
-                CatalogueDiagnostic(
-                    path=folder,
-                    code="missing-mod-info",
-                    message="本地模组缺少 mod.info，已跳过。",
-                    ref=ref,
+            nested = self._has_nested_mod_info(folder)
+            if nested is not None:
+                diagnostics.append(
+                    CatalogueDiagnostic(
+                        path=folder,
+                        code="nested-mod-folder",
+                        message=(
+                            f"根目录缺少 mod.info，但在子目录 {nested.name!r} 中发现 mod.info；"
+                            "疑似解压多套了一层目录，请将内层目录移至上级。"
+                        ),
+                        ref=ref,
+                    )
                 )
-            )
+            else:
+                diagnostics.append(
+                    CatalogueDiagnostic(
+                        path=folder,
+                        code="missing-mod-info",
+                        message="本地模组缺少 mod.info，已跳过。",
+                        ref=ref,
+                    )
+                )
             return None, diagnostics
         except (OSError, GemParseError, ValueError) as exc:
             diagnostics.append(
@@ -332,6 +429,16 @@ class CatalogueService:
                 )
             )
             return None, diagnostics
+
+        for warning in info.parse_warnings:
+            diagnostics.append(
+                CatalogueDiagnostic(
+                    path=info_path,
+                    code="mod-info-warning",
+                    message=warning,
+                    ref=ref,
+                )
+            )
         return (
             self._build_record(ref, folder, info, version=None),
             diagnostics,
@@ -358,14 +465,40 @@ class CatalogueService:
         try:
             info = parse_mod_info(info_path.read_bytes())
         except FileNotFoundError:
-            diagnostics.append(
-                CatalogueDiagnostic(
-                    path=folder,
-                    code="missing-mod-info",
-                    message="Workshop 模组缺少 mod.info，已跳过。",
-                    ref=ref,
+            nested = self._has_nested_mod_info(folder)
+            if nested is not None:
+                diagnostics.append(
+                    CatalogueDiagnostic(
+                        path=folder,
+                        code="nested-mod-folder",
+                        message=(
+                            f"Workshop 根目录缺少 mod.info，但在子目录 {nested.name!r} 中发现 "
+                            "mod.info，模组结构异常。"
+                        ),
+                        ref=ref,
+                    )
                 )
-            )
+            elif metadata and folder.name not in metadata:
+                diagnostics.append(
+                    CatalogueDiagnostic(
+                        path=folder,
+                        code="workshop-orphaned-folder",
+                        message=(
+                            "Steam appworkshop_400750.acf 已无此工坊订阅记录且缺少 mod.info，"
+                            "疑似取消订阅后的残留目录。"
+                        ),
+                        ref=ref,
+                    )
+                )
+            else:
+                diagnostics.append(
+                    CatalogueDiagnostic(
+                        path=folder,
+                        code="missing-mod-info",
+                        message="Workshop 模组缺少 mod.info，已跳过。",
+                        ref=ref,
+                    )
+                )
             return None, diagnostics
         except (OSError, GemParseError, ValueError) as exc:
             diagnostics.append(
@@ -377,6 +510,16 @@ class CatalogueService:
                 )
             )
             return None, diagnostics
+
+        for warning in info.parse_warnings:
+            diagnostics.append(
+                CatalogueDiagnostic(
+                    path=info_path,
+                    code="mod-info-warning",
+                    message=warning,
+                    ref=ref,
+                )
+            )
         return (
             self._build_record(ref, folder, info, version=metadata.get(folder.name)),
             diagnostics,
@@ -398,7 +541,7 @@ class CatalogueService:
                 if path.stem.isdigit() and path.is_file()
             )
         )
-        preview_image = find_preview_image(folder)
+        preview_image = find_preview_image(folder, declared_image=info.image)
         return ModRecord(
             ref=ref,
             folder_path=folder,
@@ -420,6 +563,7 @@ class CatalogueService:
             folder_name_issue=issue,
             workshop_meta=version,
             file_id=info.file_id,
+            delete_paths=info.delete_paths,
         )
 
     @staticmethod

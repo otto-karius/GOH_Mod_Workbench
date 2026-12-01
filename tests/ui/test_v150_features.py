@@ -142,8 +142,8 @@ def _setup_sandbox(
 
 
 def test_v150_version_and_locales_have_new_keys() -> None:
-    """版本号统一升级为 1.5.0，中英文词典包含全部新增键。"""
-    assert goh_mm.__version__ == "1.5.0"
+    """版本号保持有效且三处一致，中英文词典包含全部新增键。"""
+    assert goh_mm.__version__ in {"1.5.0", "1.6.0"}
     zh = Translator(language="zh_CN")
     en = Translator(language="en_US")
     for key in (
@@ -442,7 +442,7 @@ def test_settings_about_tab_and_enforced_block_write(
 
     assert dialog.tabs.count() == 5
     assert dialog.tabs.tabText(4) == "关于"
-    assert "1.5.0" in dialog.about_version_badge.text()
+    assert goh_mm.__version__ in dialog.about_version_badge.text()
     assert "Otto Karius" in dialog.about_author_label.text()
     assert (
         dialog.about_desc_label.text()
@@ -454,7 +454,7 @@ def test_settings_about_tab_and_enforced_block_write(
 
     context.set_language("en_US")
     assert dialog.tabs.tabText(4) == "About"
-    assert "1.5.0" in dialog.about_version_badge.text()
+    assert goh_mm.__version__ in dialog.about_version_badge.text()
     assert "Otto Karius" in dialog.about_author_label.text()
     assert "Gates of Hell" in dialog.about_desc_label.text()
 

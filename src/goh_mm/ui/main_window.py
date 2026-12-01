@@ -152,6 +152,7 @@ class MainWindow(QMainWindow):
         unsaved_choice: UnsavedChoice | None = None,
         launch_dirty_choice: LaunchChoice | None = None,
         integrity_fn: Callable[[], ProcessIntegrity] | None = None,
+        update_checker: Callable[[], object] | None = None,
     ) -> None:
         super().__init__(parent)
         self.context = context
@@ -164,6 +165,8 @@ class MainWindow(QMainWindow):
         self.unsaved_choice = unsaved_choice or self._ask_unsaved
         self.launch_dirty_choice = launch_dirty_choice or self._ask_launch_dirty
         self._process_integrity = (integrity_fn or get_process_integrity_level)()
+        self._update_checker = update_checker
+        self._startup_update_checked = False
         self._pages: dict[str, PageProtocol] = {}
         self._page_indices: dict[str, int] = {}
         self._share_dialogs: list[QDialog] = []
@@ -672,6 +675,42 @@ class MainWindow(QMainWindow):
 
     def _startup_refresh(self) -> None:
         self.refresh_catalogue()
+        if (
+            not self._startup_update_checked
+            and self.context.state.config.update.auto_check_on_startup
+        ):
+            self._startup_update_checked = True
+            QTimer.singleShot(2500, self._startup_check_update)
+
+    def _startup_check_update(self) -> None:
+        if not self.context.state.config.update.auto_check_on_startup:
+            return
+        checker = self._update_checker or self.context.facade.check_for_updates
+        self.context.run_job(
+            "window.startup_update_check",
+            lambda _job: checker(),
+            on_success=self._on_startup_update_checked,
+            on_error=lambda _msg: None,
+        )
+
+    def _on_startup_update_checked(self, result: object) -> None:
+        from goh_mm.services.update_service import UpdateCheckResult
+
+        if not isinstance(result, UpdateCheckResult) or result.status != "update_available":
+            return
+        ignored = self.context.state.config.update.ignored_version
+        if ignored and result.latest_version == ignored:
+            return
+        msg = self.context.tr(
+            "ui.d.main.update_available_notice",
+            latest=result.latest_version or "",
+        )
+        if msg == "ui.d.main.update_available_notice":
+            msg = (
+                f"发现 GOH Mod Workbench 新版本 v{result.latest_version}，"
+                "可在“设置 → 关于”查看并下载。"
+            )
+        self.context.notice.emit(msg)
 
     def _set_process_status(self, status: ProcessStatus | None) -> None:
         self._last_process = status

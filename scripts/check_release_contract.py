@@ -17,6 +17,7 @@ DOC_PATH = PROJECT_ROOT / "docs" / "github-release.md"
 GITIGNORE_PATH = PROJECT_ROOT / ".gitignore"
 GITATTRIBUTES_PATH = PROJECT_ROOT / ".gitattributes"
 PYPROJECT_PATH = PROJECT_ROOT / "pyproject.toml"
+PACKAGE_INIT_PATH = PROJECT_ROOT / "src" / "goh_mm" / "__init__.py"
 BUILD_SCRIPT_PATH = PROJECT_ROOT / "packaging" / "build_exe.py"
 DIST_ROOT = PROJECT_ROOT / "dist"
 
@@ -26,6 +27,7 @@ VERSION_PATTERN = re.compile(
     r"(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$"
 )
 APP_VERSION_PATTERN = re.compile(r'^APP_VERSION = "([^"]+)"$', re.MULTILINE)
+INIT_VERSION_PATTERN = re.compile(r'^__version__ = "([^"]+)"$', re.MULTILINE)
 SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
 
 
@@ -84,11 +86,17 @@ def expected_artifact_paths(version: str) -> tuple[Path, Path]:
     return DIST_ROOT / f"{bundle}.zip", DIST_ROOT / f"{bundle}.zip.sha256"
 
 
-def _source_versions() -> tuple[str, str]:
+def _source_versions() -> tuple[str, str, str]:
     project_data = tomllib.loads(_read_text(PYPROJECT_PATH))
     project_version = project_data.get("project", {}).get("version")
     if not isinstance(project_version, str):
         raise ContractError("pyproject.toml 缺少 project.version。")
+
+    init_text = _read_text(PACKAGE_INIT_PATH)
+    init_match = INIT_VERSION_PATTERN.search(init_text)
+    if init_match is None:
+        raise ContractError("src/goh_mm/__init__.py 缺少 __version__ 定义。")
+    init_version = init_match.group(1)
 
     build_text = _read_text(BUILD_SCRIPT_PATH)
     match = APP_VERSION_PATTERN.search(build_text)
@@ -98,17 +106,20 @@ def _source_versions() -> tuple[str, str]:
     expected_name_line = 'PORTABLE_BUNDLE_NAME = f"GOH_Mod_Workbench_v{APP_VERSION}_Portable"'
     if expected_name_line not in build_text:
         raise ContractError("打包器未使用 GOH_Mod_Workbench_v<版本>_Portable 命名约定。")
-    return project_version, build_version
+    return project_version, init_version, build_version
 
 
 def validate_versions(requested_version: str | None) -> str:
-    project_version, build_version = _source_versions()
+    project_version, init_version, build_version = _source_versions()
     normalized_project = normalize_version(project_version)
+    normalized_init = normalize_version(init_version)
     normalized_build = normalize_version(build_version)
-    if normalized_project != normalized_build:
+    if len({normalized_project, normalized_init, normalized_build}) != 1:
         raise ContractError(
             "版本不一致："
-            f"pyproject.toml={project_version}，packaging/build_exe.py={build_version}。"
+            f"pyproject.toml={project_version}，"
+            f"src/goh_mm/__init__.py={init_version}，"
+            f"packaging/build_exe.py={build_version}。"
         )
     selected = (
         normalize_version(requested_version)
@@ -118,7 +129,7 @@ def validate_versions(requested_version: str | None) -> str:
     if selected != normalized_project:
         raise ContractError(
             f"发布版本 {selected} 与源码版本 {normalized_project} 不一致；"
-            "请先同步修改 pyproject.toml 和 packaging/build_exe.py。"
+            "请先同步修改 pyproject.toml、src/goh_mm/__init__.py 和 packaging/build_exe.py。"
         )
     return selected
 

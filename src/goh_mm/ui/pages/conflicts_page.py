@@ -8,13 +8,16 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtGui import QColor, QMouseEvent
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QCheckBox,
     QComboBox,
     QFrame,
     QHBoxLayout,
     QHeaderView,
     QLabel,
+    QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSplitter,
@@ -27,10 +30,17 @@ from PySide6.QtWidgets import (
 
 from goh_mm.application.state import WorkbenchState
 from goh_mm.core.models import ConflictSeverity, ModRef, VfsConflict
+from goh_mm.services.conflict_service import explain_conflict
+from goh_mm.services.static_audit_service import (
+    StaticAuditDepth,
+    StaticAuditFinding,
+    StaticAuditReport,
+)
 from goh_mm.ui.context import UiContext
 from goh_mm.ui.dialogs.diff_dialog import DiffDialog
 
 _JOB_ANALYZE = "ui.c.conflicts.analyze"
+_JOB_STATIC_AUDIT = "ui.c.conflicts.static_audit"
 
 
 def _named[T: QWidget](widget: T, object_name: str) -> T:
@@ -92,6 +102,10 @@ class ConflictsPage(QWidget):
         self._filter_ref: ModRef | None = None
         self.last_diff_dialog: DiffDialog | None = None
         self._loading = False
+        self._audit_running = False
+        self._audit_generation = 0
+        self._audit_report: StaticAuditReport | None = None
+        self._delete_expanded = False
 
         self.title = _named(QLabel(), "PageTitle")
         self.status = _named(QLabel(), "Muted")
@@ -148,7 +162,43 @@ class ConflictsPage(QWidget):
         file_pane = QWidget()
         file_layout = QVBoxLayout(file_pane)
         file_layout.setContentsMargins(0, 0, 0, 0)
+        file_layout.setSpacing(8)
+
+        self.delete_banner = _named(QFrame(file_pane), "ConflictDeleteBanner")
+        delete_banner_layout = QVBoxLayout(self.delete_banner)
+        delete_banner_layout.setContentsMargins(10, 6, 10, 6)
+        delete_banner_layout.setSpacing(6)
+        self.delete_toggle_button = _named(QPushButton(self.delete_banner), "ConflictDeleteToggle")
+        self.delete_toggle_button.setFlat(True)
+        self.delete_toggle_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.delete_toggle_button.clicked.connect(self._toggle_delete_panel)
+        delete_banner_layout.addWidget(self.delete_toggle_button, 0, Qt.AlignmentFlag.AlignLeft)
+        self.delete_list = _named(QListWidget(self.delete_banner), "ConflictDeleteList")
+        self.delete_list.setMaximumHeight(130)
+        self.delete_list.hide()
+        delete_banner_layout.addWidget(self.delete_list)
+        self.delete_banner.hide()
+        file_layout.addWidget(self.delete_banner)
+
         file_layout.addWidget(self.file_table, 1)
+
+        self.insight_card = _named(QFrame(file_pane), "ConflictInsightCard")
+        insight_layout = QVBoxLayout(self.insight_card)
+        insight_layout.setContentsMargins(12, 8, 12, 8)
+        insight_layout.setSpacing(4)
+        self.insight_title_label = _named(QLabel(self.insight_card), "SectionTitle")
+        self.insight_subsystem_label = _named(QLabel(self.insight_card), "Secondary")
+        self.insight_subsystem_label.setWordWrap(True)
+        self.insight_detail_label = _named(QLabel(self.insight_card), "ConflictInsightDetail")
+        self.insight_detail_label.setWordWrap(True)
+        self.insight_advice_label = _named(QLabel(self.insight_card), "Muted")
+        self.insight_advice_label.setWordWrap(True)
+        insight_layout.addWidget(self.insight_title_label)
+        insight_layout.addWidget(self.insight_subsystem_label)
+        insight_layout.addWidget(self.insight_detail_label)
+        insight_layout.addWidget(self.insight_advice_label)
+        file_layout.addWidget(self.insight_card)
+
         file_actions = QHBoxLayout()
         self.compare_button = _named(QPushButton(), "ConflictCompareButton")
         self.reverse_loser_label = _named(QLabel(), "Secondary")
@@ -194,6 +244,91 @@ class ConflictsPage(QWidget):
         matrix.setSizes([280, 700])
         self.tabs.addTab(matrix, "")
 
+        # ── Tab 3：Mod 静态检查 ───────────────────────────────────────────────
+        audit_pane = _named(QWidget(), "StaticAuditTab")
+        audit_layout = QVBoxLayout(audit_pane)
+        audit_layout.setContentsMargins(0, 6, 0, 0)
+        audit_layout.setSpacing(8)
+
+        audit_toolbar = QHBoxLayout()
+        audit_toolbar.setSpacing(8)
+        self.audit_scope_label = _named(QLabel(audit_pane), "Secondary")
+        self.audit_scope_combo = _named(QComboBox(audit_pane), "StaticAuditScopeCombo")
+        self.audit_scope_combo.setMinimumWidth(200)
+        self.audit_deep_check = _named(QCheckBox(audit_pane), "StaticAuditDeepCheck")
+        self.audit_run_button = _named(QPushButton(audit_pane), "StaticAuditRunButton")
+        self.audit_run_button.setProperty("primary", True)
+        self.audit_cancel_button = _named(QPushButton(audit_pane), "StaticAuditCancelButton")
+        self.audit_cancel_button.setEnabled(False)
+        audit_toolbar.addWidget(self.audit_scope_label)
+        audit_toolbar.addWidget(self.audit_scope_combo)
+        audit_toolbar.addWidget(self.audit_deep_check)
+        audit_toolbar.addWidget(self.audit_run_button)
+        audit_toolbar.addWidget(self.audit_cancel_button)
+        audit_toolbar.addStretch(1)
+        audit_layout.addLayout(audit_toolbar)
+
+        audit_filter_row = QHBoxLayout()
+        audit_filter_row.setSpacing(8)
+        self.audit_level_combo = _named(QComboBox(audit_pane), "StaticAuditLevelCombo")
+        self.audit_level_combo.addItem("", None)
+        self.audit_level_combo.addItem("", "critical")
+        self.audit_level_combo.addItem("", "warning")
+        self.audit_level_combo.addItem("", "info")
+        self.audit_search_edit = _named(QLineEdit(audit_pane), "StaticAuditSearchEdit")
+        self.audit_summary_label = _named(QLabel(audit_pane), "Muted")
+        self.audit_summary_label.setWordWrap(True)
+        audit_filter_row.addWidget(self.audit_level_combo)
+        audit_filter_row.addWidget(self.audit_search_edit, 1)
+        audit_filter_row.addWidget(self.audit_summary_label, 1)
+        audit_layout.addLayout(audit_filter_row)
+
+        self.audit_progress = _named(QProgressBar(audit_pane), "StaticAuditProgress")
+        self.audit_progress.setTextVisible(False)
+        self.audit_progress.hide()
+        audit_layout.addWidget(self.audit_progress)
+
+        audit_splitter = _named(
+            QSplitter(Qt.Orientation.Vertical, audit_pane), "StaticAuditSplitter"
+        )
+        self.audit_table = _named(QTableWidget(0, 6), "StaticAuditTable")
+        self.audit_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
+        self.audit_table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.audit_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.audit_table.setAlternatingRowColors(True)
+        self.audit_table.verticalHeader().setVisible(False)
+        audit_header = self.audit_table.horizontalHeader()
+        audit_header.setStretchLastSection(False)
+        for col in (0, 1, 5):
+            audit_header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        for col in (2, 3, 4):
+            audit_header.setSectionResizeMode(col, QHeaderView.ResizeMode.Stretch)
+        audit_splitter.addWidget(self.audit_table)
+
+        self.audit_detail_card = _named(QFrame(audit_splitter), "StaticAuditDetailCard")
+        audit_detail_layout = QVBoxLayout(self.audit_detail_card)
+        audit_detail_layout.setContentsMargins(12, 8, 12, 8)
+        audit_detail_layout.setSpacing(6)
+        audit_detail_header = QHBoxLayout()
+        self.audit_detail_title = _named(QLabel(self.audit_detail_card), "SectionTitle")
+        self.audit_open_dir_button = _named(
+            QPushButton(self.audit_detail_card), "StaticAuditOpenDirButton"
+        )
+        self.audit_open_dir_button.setEnabled(False)
+        audit_detail_header.addWidget(self.audit_detail_title, 1)
+        audit_detail_header.addWidget(self.audit_open_dir_button)
+        audit_detail_layout.addLayout(audit_detail_header)
+        self.audit_detail_text = _named(
+            QPlainTextEdit(self.audit_detail_card), "StaticAuditDetailText"
+        )
+        self.audit_detail_text.setReadOnly(True)
+        self.audit_detail_text.setMaximumHeight(110)
+        audit_detail_layout.addWidget(self.audit_detail_text)
+        audit_splitter.addWidget(self.audit_detail_card)
+        audit_splitter.setSizes([380, 140])
+        audit_layout.addWidget(audit_splitter, 1)
+        self.tabs.addTab(audit_pane, "")
+
         filter_row = QHBoxLayout()
         self.filter_label = _named(QLabel(), "Secondary")
         filter_row.addWidget(self.filter_label)
@@ -233,6 +368,12 @@ class ConflictsPage(QWidget):
         self.file_table.cellDoubleClicked.connect(lambda _row, _column: self._open_selected_diff())
         self.mod_combo.currentIndexChanged.connect(self._sync_matrix_list_from_combo)
         self.matrix_mod_list.currentRowChanged.connect(self._sync_combo_from_matrix_list)
+        self.audit_run_button.clicked.connect(self._start_static_audit)
+        self.audit_cancel_button.clicked.connect(self._cancel_static_audit)
+        self.audit_level_combo.currentIndexChanged.connect(self._refresh_audit_table)
+        self.audit_search_edit.textChanged.connect(self._refresh_audit_table)
+        self.audit_table.itemSelectionChanged.connect(self._refresh_audit_detail)
+        self.audit_open_dir_button.clicked.connect(self._open_selected_audit_dir)
         self.context.state_changed.connect(self.set_state)
         self.context.language_changed.connect(self.retranslate_ui)
         self.context.theme_changed.connect(self._apply_theme)
@@ -240,15 +381,28 @@ class ConflictsPage(QWidget):
 
     def set_state(self, state: WorkbenchState) -> None:
         new_profile = state.active.profile_id
-        if self._profile_id is not None and new_profile != self._profile_id:
+        profile_changed = self._profile_id is not None and new_profile != self._profile_id
+        catalogue_changed = state.catalogue.revision != self._state.catalogue.revision
+        if profile_changed:
             self.context.cancel_job(_JOB_ANALYZE)
             self._filter_ref = None
+        if profile_changed or catalogue_changed:
+            self._audit_generation += 1
+            if self._audit_running:
+                self.context.cancel_job(_JOB_STATIC_AUDIT)
+                self._audit_running = False
+            self._audit_report = None
         self._state = state
         self._profile_id = new_profile
         self._revision = state.revision
         self._refresh_summary()
+        self._refresh_delete_banner()
         self._refresh_table()
         self._refresh_mod_combo()
+        self._refresh_audit_scope_combo()
+        if profile_changed or catalogue_changed:
+            self._refresh_audit_summary()
+            self._refresh_audit_table()
         self._refresh_baseline()
         self._update_controls()
 
@@ -260,6 +414,17 @@ class ConflictsPage(QWidget):
             self._start_analysis()
 
     def handle_navigation(self, payload: object | None) -> None:
+        if isinstance(payload, dict):
+            tab = payload.get("tab")
+            target_ref = payload.get("ref")
+            if tab == "static_audit":
+                self.open_static_audit_for(
+                    target_ref if isinstance(target_ref, ModRef) else None,
+                    auto_run=bool(payload.get("auto_run", True)),
+                )
+                return
+            payload = target_ref
+
         ref: ModRef | None = None
         if isinstance(payload, ModRef):
             ref = payload
@@ -288,6 +453,34 @@ class ConflictsPage(QWidget):
                 self.mod_combo.setCurrentIndex(index)
         self._refresh_table()
         self.clear_filter_button.setVisible(ref is not None)
+
+    def open_static_audit_for(
+        self,
+        ref: ModRef | None = None,
+        *,
+        auto_run: bool = True,
+    ) -> None:
+        """切换到静态检查子页，可选定位特定模组并自动启动检查。"""
+        self.tabs.setCurrentIndex(2)
+        self._refresh_audit_scope_combo()
+        if ref is None:
+            self.audit_scope_combo.setCurrentIndex(0)
+        else:
+            index = next(
+                (
+                    idx
+                    for idx in range(self.audit_scope_combo.count())
+                    if self.audit_scope_combo.itemData(idx) == ref
+                ),
+                0,
+            )
+            self.audit_scope_combo.setCurrentIndex(index)
+        if auto_run:
+            if self._audit_running:
+                self._audit_generation += 1
+                self.context.cancel_job(_JOB_STATIC_AUDIT)
+                self._audit_running = False
+            self._start_static_audit()
 
     def clear_mod_filter(self) -> None:
         self._filter_ref = None
@@ -357,13 +550,68 @@ class ConflictsPage(QWidget):
         self._update_controls()
 
     def _on_progress(self, key: str, current: int, total: int) -> None:
-        if key != _JOB_ANALYZE:
+        if key == _JOB_ANALYZE:
+            if total <= 0:
+                self.progress.setRange(0, 0)
+            else:
+                self.progress.setRange(0, total)
+                self.progress.setValue(current)
+        elif key == _JOB_STATIC_AUDIT:
+            if total <= 0:
+                self.audit_progress.setRange(0, 0)
+            else:
+                self.audit_progress.setRange(0, total)
+                self.audit_progress.setValue(current)
+
+    def _toggle_delete_panel(self) -> None:
+        self._delete_expanded = not self._delete_expanded
+        self.delete_list.setVisible(self._delete_expanded)
+        self._refresh_delete_banner()
+
+    def _refresh_delete_banner(self) -> None:
+        conflict_state = self._state.conflicts
+        if conflict_state.status != "ready" or conflict_state.stale:
+            self.delete_banner.hide()
+            self.delete_list.clear()
             return
-        if total <= 0:
-            self.progress.setRange(0, 0)
-        else:
-            self.progress.setRange(0, total)
-            self.progress.setValue(current)
+        deletes = conflict_state.delete_conflicts
+        if not deletes:
+            self.delete_banner.hide()
+            self.delete_list.clear()
+            return
+        mod_hits = [item for item in deletes if item.affected_mod is not None]
+        arrow = "▼" if self._delete_expanded else "▶"
+        title = self.context.tr(
+            "ui.c.conflicts.delete_banner",
+            total=len(deletes),
+            mod_hits=len(mod_hits),
+        )
+        if title == "ui.c.conflicts.delete_banner":
+            title = (
+                f"检测到 {len(deletes)} 条 {{delete}} 抹除规则"
+                f"（其中 {len(mod_hits)} 条命中前置模组）"
+            )
+        self.delete_toggle_button.setText(f"{arrow} {title}")
+        self.delete_banner.show()
+        self.delete_list.setVisible(self._delete_expanded)
+        self.delete_list.clear()
+        if not self._delete_expanded:
+            return
+        for item in deletes:
+            deleter_label = self._ref_label(item.deleter)
+            if item.affected_mod is not None:
+                target_label = self._ref_label(item.affected_mod)
+                sample = f"（如 {', '.join(item.sample_paths[:2])}）" if item.sample_paths else ""
+                text = (
+                    f'[前置冲突] {deleter_label} {{delete "{item.delete_rule}"}}'
+                    f" → 将抹除 {target_label} 的 {item.affected_count} 个文件{sample}"
+                )
+            else:
+                text = (
+                    f'[原版屏蔽] {deleter_label} {{delete "{item.delete_rule}"}}'
+                    f" → 清空 {item.affected_count} 个原版条目"
+                )
+            self.delete_list.addItem(text)
 
     def _refresh_summary(self) -> None:
         conflict_state = self._state.conflicts
@@ -498,10 +746,26 @@ class ConflictsPage(QWidget):
             else None
         )
         conflict_counts: dict[ModRef, int] = {}
+        critical_counts: dict[ModRef, int] = {}
         for conflict in self._visible_conflicts():
             conflict_counts[conflict.winner] = conflict_counts.get(conflict.winner, 0) + 1
+            if conflict.severity is ConflictSeverity.CRITICAL:
+                critical_counts[conflict.winner] = critical_counts.get(conflict.winner, 0) + 1
             for loser in conflict.losers:
                 conflict_counts[loser] = conflict_counts.get(loser, 0) + 1
+                if conflict.severity is ConflictSeverity.CRITICAL:
+                    critical_counts[loser] = critical_counts.get(loser, 0) + 1
+        delete_mods = {
+            item.deleter
+            for item in self._state.conflicts.delete_conflicts
+            if item.affected_mod is not None
+        }
+        overlap_mods = {
+            ref
+            for pair in self._state.conflicts.overlap_pairs
+            if pair.critical
+            for ref in (pair.first, pair.second)
+        }
 
         self.mod_combo.blockSignals(True)
         self.matrix_mod_list.blockSignals(True)
@@ -511,7 +775,15 @@ class ConflictsPage(QWidget):
             if entry.ref is not None:
                 label = self._ref_label(entry.ref)
                 count = conflict_counts.get(entry.ref, 0)
-                list_label = f"{label} ({count})" if count else label
+                tags: list[str] = []
+                if count:
+                    crit = critical_counts.get(entry.ref, 0)
+                    tags.append(f"{count}冲突/{crit}致命" if crit else f"{count}")
+                if entry.ref in delete_mods:
+                    tags.append("{delete}")
+                if entry.ref in overlap_mods:
+                    tags.append("高重叠")
+                list_label = f"{label} ({', '.join(tags)})" if tags else label
                 self.mod_combo.addItem(label, entry.ref)
                 item = QListWidgetItem(list_label)
                 item.setData(Qt.ItemDataRole.UserRole, entry.ref)
@@ -615,13 +887,13 @@ class ConflictsPage(QWidget):
         )
         facade = self.context.facade
         revision = self._state.revision
-        refs = list(self._state.active.all_draft_refs)
-        if loser not in refs or conflict.winner not in refs:
-            return
-        refs.remove(loser)
-        winner_index = refs.index(conflict.winner)
-        refs.insert(winner_index + 1, loser)
         try:
+            refs = list(self._state.active.all_draft_refs)
+            if loser not in refs or conflict.winner not in refs:
+                return
+            refs.remove(loser)
+            winner_index = refs.index(conflict.winner)
+            refs.insert(winner_index + 1, loser)
             facade.reorder_draft(refs, expected_revision=revision)
         except Exception as exc:
             self.context.error.emit(str(exc))
@@ -654,10 +926,26 @@ class ConflictsPage(QWidget):
         selected_conflict = self._selected_conflict()
         selected = selected_conflict is not None
         self._sync_reverse_controls(selected_conflict)
+        self._refresh_insight_card(selected_conflict)
         self.compare_button.setEnabled(selected)
         self.reverse_button.setEnabled(selected and ready)
         self.analyze_button.setEnabled(not self._loading and self._profile_id is not None)
         self.clear_filter_button.setVisible(self._filter_ref is not None)
+
+    def _refresh_insight_card(self, conflict: VfsConflict | None) -> None:
+        if conflict is None:
+            self.insight_subsystem_label.setText(
+                self.context.tr("ui.c.conflicts.insight_empty")
+                if self.context.translator.has_key("ui.c.conflicts.insight_empty")
+                else "点击上方任意冲突路径，可在此查看受影响的游戏子系统与调整建议。"
+            )
+            self.insight_detail_label.clear()
+            self.insight_advice_label.clear()
+            return
+        explained = explain_conflict(conflict)
+        self.insight_subsystem_label.setText(f"[{explained.subsystem}] {explained.impact_summary}")
+        self.insight_detail_label.setText(f"{explained.winner_effect} {explained.vanilla_impact}")
+        self.insight_advice_label.setText(explained.reorder_advice)
 
     def _sync_reverse_controls(self, conflict: VfsConflict | None) -> None:
         """同步被覆盖项选择器和带名称的反转动作。"""
@@ -725,6 +1013,16 @@ class ConflictsPage(QWidget):
         self.clear_filter_button.setText(self.context.tr("ui.c.conflicts.clear_filter"))
         self.tabs.setTabText(0, self.context.tr("ui.c.conflicts.by_file"))
         self.tabs.setTabText(1, self.context.tr("ui.c.conflicts.by_mod"))
+        static_tab_label = self.context.tr("ui.c.conflicts.static_audit_tab")
+        if static_tab_label == "ui.c.conflicts.static_audit_tab":
+            static_tab_label = "静态检查"
+        self.tabs.setTabText(2, static_tab_label)
+        self.insight_title_label.setText(
+            self.context.tr("ui.c.conflicts.insight_title")
+            if self.context.translator.has_key("ui.c.conflicts.insight_title")
+            else "冲突解读与决策参考"
+        )
+        self._retranslate_static_audit_tab()
         self.file_table.setHorizontalHeaderLabels(
             [
                 self.context.tr("ui.c.conflicts.column_severity"),
@@ -764,7 +1062,273 @@ class ConflictsPage(QWidget):
         self.file_table.setStyleSheet(
             f"font-family: {tokens.mono_font_stack}; font-size: {tokens.mono_px:g}px;"
         )
+        self.audit_table.setStyleSheet(
+            f"font-family: {tokens.mono_font_stack}; font-size: {tokens.mono_px:g}px;"
+        )
+        self.delete_banner.setStyleSheet(
+            "QFrame#ConflictDeleteBanner {"
+            f"background: {tokens.high_soft};"
+            f"border-left: 3px solid {tokens.status_high};"
+            "border-radius: 6px;"
+            "}"
+        )
+        self.delete_toggle_button.setStyleSheet(
+            "QPushButton#ConflictDeleteToggle {"
+            f"color: {tokens.status_high}; font-weight: 600;"
+            "text-align: left; border: none; background: transparent;"
+            "}"
+        )
+        self.insight_card.setStyleSheet(
+            "QFrame#ConflictInsightCard {"
+            f"background: {tokens.bg_surface};"
+            f"border: 1px solid {tokens.border_subtle};"
+            "border-radius: 6px;"
+            "}"
+        )
+        self._refresh_delete_banner()
         self._refresh_table()
+        self._refresh_audit_table()
+
+    def _refresh_audit_scope_combo(self) -> None:
+        current = self.audit_scope_combo.currentData()
+        self.audit_scope_combo.blockSignals(True)
+        self.audit_scope_combo.clear()
+        active_label = self.context.tr("ui.c.audit.scope_active")
+        if active_label == "ui.c.audit.scope_active":
+            active_label = "当前激活列表"
+        self.audit_scope_combo.addItem(active_label, None)
+        for record in self._state.catalogue.records:
+            self.audit_scope_combo.addItem(f"{record.display_name} ({record.ref})", record.ref)
+        if isinstance(current, ModRef):
+            idx = next(
+                (
+                    i
+                    for i in range(self.audit_scope_combo.count())
+                    if self.audit_scope_combo.itemData(i) == current
+                ),
+                0,
+            )
+            self.audit_scope_combo.setCurrentIndex(idx)
+        else:
+            self.audit_scope_combo.setCurrentIndex(0)
+        self.audit_scope_combo.blockSignals(False)
+
+    def _start_static_audit(self) -> None:
+        if self._audit_running:
+            return
+        selected_ref = self.audit_scope_combo.currentData()
+        refs = (selected_ref,) if isinstance(selected_ref, ModRef) else None
+        depth: StaticAuditDepth = "deep" if self.audit_deep_check.isChecked() else "quick"
+        facade = self.context.facade
+        self._audit_generation += 1
+        generation = self._audit_generation
+        profile_id = self._profile_id
+        self._audit_running = True
+        self.audit_run_button.setEnabled(False)
+        self.audit_cancel_button.setEnabled(True)
+        self.audit_progress.setRange(0, 0)
+        self.audit_progress.show()
+        self.audit_summary_label.setText(
+            self.context.tr("ui.c.audit.running")
+            if self.context.translator.has_key("ui.c.audit.running")
+            else "正在执行静态检查…"
+        )
+
+        def work(job: Any) -> StaticAuditReport:
+            return facade.run_static_audit(
+                refs=refs,
+                depth=depth,
+                progress_cb=job.progress,
+                cancel_check=job.cancelled,
+            )
+
+        def success(result: object) -> None:
+            if (
+                generation == self._audit_generation
+                and profile_id == self._profile_id
+                and isinstance(result, StaticAuditReport)
+            ):
+                self._audit_report = result
+                self._refresh_audit_summary()
+                self._refresh_audit_table()
+
+        def failure(message: str) -> None:
+            if generation == self._audit_generation and profile_id == self._profile_id:
+                self.audit_summary_label.setText(message)
+
+        submitted = self.context.run_job(
+            _JOB_STATIC_AUDIT,
+            work,
+            on_success=success,
+            on_error=failure,
+            on_finished=lambda status: self._static_audit_finished(status, generation=generation),
+        )
+        if not submitted:
+            self._static_audit_finished("rejected", generation=generation)
+
+    def _cancel_static_audit(self) -> None:
+        self.context.cancel_job(_JOB_STATIC_AUDIT)
+
+    def _static_audit_finished(self, status: str, *, generation: int | None = None) -> None:
+        if generation is not None and generation != self._audit_generation:
+            return
+        self._audit_running = False
+        self.audit_run_button.setEnabled(True)
+        self.audit_cancel_button.setEnabled(False)
+        self.audit_progress.hide()
+        if status == "cancelled":
+            if self._audit_report is None:
+                self.audit_summary_label.setText(
+                    self.context.tr("ui.c.audit.cancelled")
+                    if self.context.translator.has_key("ui.c.audit.cancelled")
+                    else "静态检查已取消。"
+                )
+            else:
+                self._refresh_audit_summary()
+        elif status == "rejected" and self._audit_report is None:
+            self._refresh_audit_summary()
+
+    def _refresh_audit_summary(self) -> None:
+        report = self._audit_report
+        if report is None:
+            self.audit_summary_label.setText(
+                self.context.tr("ui.c.audit.idle")
+                if self.context.translator.has_key("ui.c.audit.idle")
+                else "选择范围后点击“开始静态检查”；默认 L1+L2 快速模式，L3 深度校验可按需勾选。"
+            )
+            return
+        crit = sum(1 for item in report.findings if item.level == "critical")
+        warn = sum(1 for item in report.findings if item.level == "warning")
+        info = sum(1 for item in report.findings if item.level == "info")
+        notes: list[str] = [
+            f"致命 {crit} / 警告 {warn} / 提示 {info}",
+            f"已扫脚本 {report.scanned_files} 个",
+            f"{report.elapsed_ms:.0f} ms",
+        ]
+        if report.skipped_large_files:
+            notes.append(f"跳过超大文件 {report.skipped_large_files}")
+        if report.budget_reached:
+            notes.append("已达读取预算上限（可切单模组或深度模式）")
+        if report.cancelled:
+            notes.append("已取消")
+        self.audit_summary_label.setText(" · ".join(notes))
+
+    def _refresh_audit_table(self, *_args: object) -> None:
+        report = self._audit_report
+        self.audit_table.setRowCount(0)
+        if report is None:
+            self._refresh_audit_detail()
+            return
+        level_filter = self.audit_level_combo.currentData()
+        query = self.audit_search_edit.text().strip().casefold()
+        tokens = self.context.tokens
+        color_map = {
+            "critical": tokens.status_critical,
+            "warning": tokens.status_high,
+            "info": tokens.text_secondary,
+        }
+        for finding in report.findings:
+            if isinstance(level_filter, str) and finding.level != level_filter:
+                continue
+            if query:
+                hay = " ".join(
+                    (
+                        finding.rule_id,
+                        finding.title,
+                        finding.vfs_path,
+                        finding.detail,
+                        self._ref_label(finding.mod_ref),
+                    )
+                ).casefold()
+                if query not in hay:
+                    continue
+            row = self.audit_table.rowCount()
+            self.audit_table.insertRow(row)
+            lvl_item = QTableWidgetItem(finding.level.upper())
+            lvl_item.setForeground(QColor(color_map[finding.level]))
+            lvl_item.setData(Qt.ItemDataRole.UserRole, finding)
+            values = (
+                lvl_item,
+                QTableWidgetItem(finding.layer),
+                QTableWidgetItem(self._ref_label(finding.mod_ref)),
+                QTableWidgetItem(finding.title),
+                QTableWidgetItem(finding.vfs_path),
+                QTableWidgetItem(str(finding.line_number) if finding.line_number else "—"),
+            )
+            for col, item in enumerate(values):
+                item.setToolTip(finding.detail if col == 3 else item.text())
+                self.audit_table.setItem(row, col, item)
+        if self.audit_table.rowCount() > 0:
+            self.audit_table.selectRow(0)
+        self._refresh_audit_detail()
+
+    def _selected_audit_finding(self) -> StaticAuditFinding | None:
+        row = self.audit_table.currentRow()
+        if row < 0:
+            return None
+        item = self.audit_table.item(row, 0)
+        finding = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
+        return finding if isinstance(finding, StaticAuditFinding) else None
+
+    def _refresh_audit_detail(self) -> None:
+        finding = self._selected_audit_finding()
+        if finding is None:
+            self.audit_detail_text.setPlainText("")
+            self.audit_open_dir_button.setEnabled(False)
+            return
+        line_str = f"第 {finding.line_number} 行" if finding.line_number else "整文件/元数据"
+        self.audit_detail_text.setPlainText(
+            f"[{finding.layer} / {finding.rule_id}] {finding.title}\n"
+            f"模组：{self._ref_label(finding.mod_ref)} | 路径：{finding.vfs_path} ({line_str})\n"
+            f"详情：{finding.detail}\n"
+            f"建议：{finding.suggestion}"
+        )
+        self.audit_open_dir_button.setEnabled(True)
+
+    def _open_selected_audit_dir(self) -> None:
+        finding = self._selected_audit_finding()
+        if finding is None:
+            return
+        record = next(
+            (item for item in self._state.catalogue.records if item.ref == finding.mod_ref),
+            None,
+        )
+        if record is not None:
+            self.context.open_directory(record.folder_path)
+
+    def _retranslate_static_audit_tab(self) -> None:
+        tr = self.context.tr
+
+        def _t(key: str, fb: str) -> str:
+            val = tr(key)
+            return fb if val == key else val
+
+        self.audit_scope_label.setText(_t("ui.c.audit.scope", "检查范围"))
+        self.audit_deep_check.setText(_t("ui.c.audit.deep_mode", "启用 L3 深度资产校验"))
+        self.audit_run_button.setText(_t("ui.c.audit.run", "开始静态检查"))
+        self.audit_cancel_button.setText(_t("ui.c.common.cancel", "取消"))
+        self.audit_search_edit.setPlaceholderText(
+            _t("ui.c.audit.search_hint", "筛选规则、路径或模组…")
+        )
+        self.audit_level_combo.setItemText(0, _t("ui.c.audit.level_all", "全部级别"))
+        self.audit_level_combo.setItemText(1, "CRITICAL")
+        self.audit_level_combo.setItemText(2, "WARNING")
+        self.audit_level_combo.setItemText(3, "INFO")
+        self.audit_detail_title.setText(_t("ui.c.audit.detail_title", "检查详情与修复建议"))
+        self.audit_open_dir_button.setText(_t("ui.c.audit.open_mod_dir", "打开模组目录"))
+        self.audit_table.setHorizontalHeaderLabels(
+            [
+                _t("ui.c.audit.col_level", "级别"),
+                _t("ui.c.audit.col_layer", "层级"),
+                _t("ui.c.audit.col_mod", "模组"),
+                _t("ui.c.audit.col_title", "检查项"),
+                _t("ui.c.audit.col_path", "路径"),
+                _t("ui.c.audit.col_line", "行号"),
+            ]
+        )
+        self._refresh_audit_scope_combo()
+        if not self._audit_running:
+            self._refresh_audit_summary()
 
 
 __all__ = ["ConflictsPage"]

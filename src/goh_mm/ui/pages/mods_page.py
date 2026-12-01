@@ -19,6 +19,8 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QInputDialog,
     QLabel,
+    QListWidget,
+    QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
@@ -35,6 +37,7 @@ from goh_mm.application.state import (
     WorkbenchState,
 )
 from goh_mm.core.models import (
+    CatalogueDiagnostic,
     ConflictSeverity,
     ModRecord,
     ModRef,
@@ -89,11 +92,13 @@ class ModsPage(QWidget):
         ] = []
         self._import_dialogs: list[QDialog] = []
         self._shortcut_dialogs: list[ShortcutDialog] = []
+        self._diag_expanded = False
         self.setObjectName("modsPage")
         self._build_ui()
         self._connect_context()
         self.set_state(self.context.state)
         self.retranslate_ui()
+        self._restyle_banners()
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
@@ -306,6 +311,29 @@ class ModsPage(QWidget):
         self.sort_combo.currentIndexChanged.connect(self._apply_filter)
         filter_row.addWidget(self.sort_combo)
         catalogue_layout.addLayout(filter_row)
+
+        self.catalogue_diag_container = QFrame(catalogue_body)
+        self.catalogue_diag_container.setObjectName("catalogueDiagBanner")
+        diag_layout = QVBoxLayout(self.catalogue_diag_container)
+        diag_layout.setContentsMargins(10, 6, 10, 6)
+        diag_layout.setSpacing(6)
+        diag_header = QHBoxLayout()
+        diag_header.setContentsMargins(0, 0, 0, 0)
+        diag_header.setSpacing(8)
+        self.catalogue_diag_toggle = QPushButton(self.catalogue_diag_container)
+        self.catalogue_diag_toggle.setObjectName("catalogueDiagToggle")
+        self.catalogue_diag_toggle.setFlat(True)
+        self.catalogue_diag_toggle.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.catalogue_diag_toggle.clicked.connect(self._toggle_catalogue_diag)
+        diag_header.addWidget(self.catalogue_diag_toggle, 1, Qt.AlignmentFlag.AlignLeft)
+        diag_layout.addLayout(diag_header)
+        self.catalogue_diag_list = QListWidget(self.catalogue_diag_container)
+        self.catalogue_diag_list.setObjectName("catalogueDiagList")
+        self.catalogue_diag_list.setMaximumHeight(168)
+        self.catalogue_diag_list.setVisible(False)
+        diag_layout.addWidget(self.catalogue_diag_list)
+        self.catalogue_diag_container.hide()
+        catalogue_layout.addWidget(self.catalogue_diag_container)
 
         self.catalogue_view = ModListView(self.context, active=False, parent=catalogue_body)
         self.catalogue_view.setObjectName("catalogueView")
@@ -1425,6 +1453,76 @@ class ModsPage(QWidget):
         style.unpolish(self.dirty_badge)
         style.polish(self.dirty_badge)
         self.dirty_badge.setVisible(True)
+        self._refresh_catalogue_diagnostics()
+
+    def _toggle_catalogue_diag(self) -> None:
+        self._diag_expanded = not self._diag_expanded
+        self.catalogue_diag_list.setVisible(self._diag_expanded)
+        self._refresh_catalogue_diagnostics()
+
+    def _diag_code_label(self, code: str) -> str:
+        mapping = {
+            "invalid-mod-info": "ui.b.mods.diag_code_invalid_info",
+            "missing-mod-info": "ui.b.mods.diag_code_missing_info",
+            "nested-mod-folder": "ui.b.mods.diag_code_nested",
+            "workshop-orphaned-folder": "ui.b.mods.diag_code_orphaned",
+            "invalid-local-folder-name": "ui.b.mods.diag_code_invalid_dir",
+            "invalid-workshop-folder-name": "ui.b.mods.diag_code_invalid_dir",
+            "mod-info-warning": "ui.b.mods.diag_code_warning",
+            "shadowed-by-workshop": "ui.b.mods.diag_code_shadowed",
+            "duplicate-engine-id": "ui.b.mods.diag_code_duplicate",
+        }
+        key = mapping.get(code)
+        if key is not None:
+            translated = self.context.tr(key)
+            if translated != key:
+                return translated
+        return code
+
+    def _refresh_catalogue_diagnostics(self) -> None:
+        diagnostics: tuple[CatalogueDiagnostic, ...] = self._state.catalogue.diagnostics
+        if not diagnostics:
+            self.catalogue_diag_container.hide()
+            self.catalogue_diag_list.clear()
+            return
+        self.catalogue_diag_container.show()
+        arrow = "▼" if self._diag_expanded else "▶"
+        text = self.context.tr("ui.b.mods.diag_banner_title", count=len(diagnostics))
+        if text == "ui.b.mods.diag_banner_title":
+            text = f"异常/跳过目录 ({len(diagnostics)})"
+        self.catalogue_diag_toggle.setText(f"{arrow} {text}")
+        self.catalogue_diag_list.setVisible(self._diag_expanded)
+        self.catalogue_diag_list.clear()
+        if not self._diag_expanded:
+            return
+        open_label = self._tr_fallback("ui.b.mods.open_dir", "打开目录")
+        for diag in diagnostics:
+            item = QListWidgetItem()
+            row_widget = QWidget(self.catalogue_diag_list)
+            row_layout = QHBoxLayout(row_widget)
+            row_layout.setContentsMargins(6, 4, 6, 4)
+            row_layout.setSpacing(8)
+            tag_label = QLabel(self._diag_code_label(diag.code), row_widget)
+            tag_label.setObjectName("Badge")
+            tag_label.setProperty("severity", "warning")
+            folder_name = diag.path.name if diag.path.name else str(diag.path)
+            msg_label = QLabel(f"[{folder_name}] {diag.message}", row_widget)
+            msg_label.setWordWrap(True)
+            open_btn = QPushButton(open_label, row_widget)
+            open_btn.setObjectName("catalogueDiagOpenButton")
+            target_dir = diag.path if diag.path.is_dir() else diag.path.parent
+            open_btn.clicked.connect(
+                lambda _checked=False, target=target_dir: self.context.open_directory(target)
+            )
+            row_layout.addWidget(tag_label)
+            row_layout.addWidget(msg_label, 1)
+            row_layout.addWidget(open_btn)
+            row_widget.adjustSize()
+            hint = row_widget.sizeHint()
+            hint.setHeight(max(hint.height(), 36))
+            item.setSizeHint(hint)
+            self.catalogue_diag_list.addItem(item)
+            self.catalogue_diag_list.setItemWidget(item, row_widget)
 
     def _has_overlap_pair(self) -> bool:
         conflict_state = self._state.conflicts
@@ -1459,6 +1557,20 @@ class ModsPage(QWidget):
         ):
             severity = str(banner.property("severity"))
             self._style_banner(banner, severity)
+        tokens = self.context.tokens
+        self.catalogue_diag_container.setStyleSheet(
+            "QFrame#catalogueDiagBanner {"
+            f"background: {tokens.high_soft};"
+            f"border-left: 3px solid {tokens.status_high};"
+            "border-radius: 6px;"
+            "}"
+        )
+        self.catalogue_diag_toggle.setStyleSheet(
+            "QPushButton#catalogueDiagToggle {"
+            f"color: {tokens.status_high}; font-weight: 600; text-align: left;"
+            "border: none; background: transparent;"
+            "}"
+        )
         self._update_banners()
 
     def _record_for_ref(self, ref: ModRef | None) -> ModRecord | None:

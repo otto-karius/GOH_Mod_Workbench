@@ -14,11 +14,13 @@ from goh_mm.core.models import (
     IndexResult,
     ModRecord,
     ModRef,
+    OverlapPair,
     PresetRecord,
     ProcessStatus,
     ProfileInfo,
     SaveModReport,
     VfsConflict,
+    VfsDeleteConflict,
 )
 
 CatalogueStatus = Literal["not_loaded", "ready", "failed"]
@@ -187,6 +189,8 @@ class ConflictState:
     analyzed_at: int | None
     stale: bool
     error: str | None = None
+    delete_conflicts: tuple[VfsDeleteConflict, ...] = ()
+    overlap_pairs: tuple[OverlapPair, ...] = ()
 
     @classmethod
     def empty(cls) -> ConflictState:
@@ -200,6 +204,8 @@ class ConflictState:
             severity_filter=None,
             analyzed_at=None,
             stale=False,
+            delete_conflicts=(),
+            overlap_pairs=(),
         )
 
 

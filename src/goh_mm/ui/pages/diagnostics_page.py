@@ -92,6 +92,7 @@ class _EnvironmentStrip(QFrame):
         self.labels: dict[str, QLabel] = {}
         self._cache_size_warning = False
         self._cache_age_warning = False
+        self._last_report: DiagnosticsReport | None = None
         layout = QGridLayout(self)
         layout.setContentsMargins(12, 8, 12, 8)
         layout.setHorizontalSpacing(context.tokens.panel_spacing)
@@ -125,12 +126,21 @@ class _EnvironmentStrip(QFrame):
         risk_box.addWidget(self.risk)
         risk_box.addWidget(self.cache_risk)
         layout.addLayout(risk_box, 1, 3)
+
+        self.runtime_mount_label = _named(QLabel(), "Secondary")
+        self.runtime_mount_label.setWordWrap(True)
+        self.steam_cache_label = _named(QLabel(), "Secondary")
+        self.steam_cache_label.setWordWrap(True)
+        layout.addWidget(self.runtime_mount_label, 2, 0, 1, 2)
+        layout.addWidget(self.steam_cache_label, 2, 2, 1, 2)
+
         layout.setColumnStretch(0, 2)
         layout.setColumnStretch(1, 2)
         layout.setColumnStretch(2, 1)
         layout.setColumnStretch(3, 2)
 
     def set_report(self, report: DiagnosticsReport | None) -> None:
+        self._last_report = report
         settings = report.render_settings if report is not None else None
         values = {
             "adapter": settings.adapter if settings else None,
@@ -176,6 +186,59 @@ class _EnvironmentStrip(QFrame):
         self.cache_risk.setText(" · ".join(cache_risks))
         self.cache_risk.setToolTip(self.cache_risk.text())
         self.cache_risk.setVisible(bool(cache_risks))
+        self._refresh_runtime_labels(report)
+
+    def _refresh_runtime_labels(self, report: DiagnosticsReport | None) -> None:
+        mounted = report.mounted_comparison if report is not None else None
+        if mounted is None:
+            self.runtime_mount_label.setText(
+                self._tr_fb(
+                    "ui.c.diagnostics.mounted_unavailable",
+                    "日志挂载对比：game.log 未包含完整 Mod 挂载列表",
+                )
+            )
+        elif mounted.matches_current_options:
+            msg = self.context.tr("ui.c.diagnostics.mounted_match", count=len(mounted.log_tokens))
+            if msg == "ui.c.diagnostics.mounted_match":
+                msg = f"日志挂载对比：与当前配置一致（共 {len(mounted.log_tokens)} 个 Mod）"
+            self.runtime_mount_label.setText(msg)
+        else:
+            diff_parts = []
+            if mounted.only_in_log:
+                diff_parts.append(f"log:{len(mounted.only_in_log)}")
+            if mounted.only_in_options:
+                diff_parts.append(f"options:{len(mounted.only_in_options)}")
+            if not diff_parts:
+                diff_parts.append("order")
+            msg = self.context.tr("ui.c.diagnostics.mounted_mismatch", detail=", ".join(diff_parts))
+            if msg == "ui.c.diagnostics.mounted_mismatch":
+                msg = f"日志挂载对比：与当前配置不同（{', '.join(diff_parts)}）"
+            self.runtime_mount_label.setText(msg)
+
+        steam_cache = report.steam_shader_cache if report is not None else None
+        if steam_cache is None or not steam_cache.exists:
+            self.steam_cache_label.setText(
+                self._tr_fb(
+                    "ui.c.diagnostics.steam_cache_missing",
+                    "Steam 着色器缓存：未检测到或未启用",
+                )
+            )
+        else:
+            msg = self.context.tr(
+                "ui.c.diagnostics.steam_cache_value",
+                size=self._size(steam_cache.total_bytes),
+                files=steam_cache.file_count,
+            )
+            if msg == "ui.c.diagnostics.steam_cache_value":
+                msg = (
+                    f"Steam 着色器缓存：{self._size(steam_cache.total_bytes)}"
+                    f"（{steam_cache.file_count} 文件）"
+                )
+            self.steam_cache_label.setText(msg)
+
+    def _tr_fb(self, key: str, fallback: str) -> str:
+        val = self.context.tr(key)
+        return fallback if val == key else val
 
     def _size(self, value: int) -> str:
         if value < 1024:
@@ -201,6 +264,7 @@ class _EnvironmentStrip(QFrame):
         self.cache_risk.setText(" · ".join(cache_risks))
         self.cache_risk.setToolTip(self.cache_risk.text())
         self.cache_risk.setVisible(bool(cache_risks))
+        self._refresh_runtime_labels(self._last_report)
 
 
 class DiagnosticsPage(QWidget):
@@ -332,9 +396,13 @@ class DiagnosticsPage(QWidget):
         self.detail_action_button = _named(QPushButton(), "FindingActionButton")
         self.detail_action_button.setProperty("primary", True)
         self.detail_action_button.clicked.connect(self._trigger_detail_action)
+        self.static_audit_action_button = _named(QPushButton(), "FindingStaticAuditButton")
+        self.static_audit_action_button.clicked.connect(self._trigger_static_audit_action)
+        self.static_audit_action_button.hide()
         self.copy_excerpt_button = _named(QPushButton(), "CopyDiagnosticExcerptButton")
         self.copy_excerpt_button.clicked.connect(self._copy_excerpt)
         detail_actions.addWidget(self.detail_action_button)
+        detail_actions.addWidget(self.static_audit_action_button)
         detail_actions.addWidget(self.copy_excerpt_button)
         detail_actions.addStretch(1)
         detail_layout.addLayout(detail_actions)
@@ -667,6 +735,7 @@ class DiagnosticsPage(QWidget):
             self.detail_excerpt.clear()
             self.detail_suggestion.clear()
             self.detail_action_button.hide()
+            self.static_audit_action_button.hide()
             self.copy_excerpt_button.setEnabled(False)
             return
         self.detail_title.setText(entry.title)
@@ -688,10 +757,27 @@ class DiagnosticsPage(QWidget):
             self.detail_action_button.show()
         else:
             self.detail_action_button.hide()
+        has_suspect = bool(entry.finding is not None and entry.finding.finding.suspected_mods)
+        audit_btn_text = self.context.tr("ui.c.diagnostics.run_static_audit")
+        if audit_btn_text == "ui.c.diagnostics.run_static_audit":
+            audit_btn_text = "对嫌疑 Mod 运行静态检查"
+        self.static_audit_action_button.setText(audit_btn_text)
+        self.static_audit_action_button.setVisible(has_suspect)
 
     def _trigger_detail_action(self) -> None:
         if self._current_entry is not None and self._current_entry.finding is not None:
             self._navigate_finding(self._current_entry.finding)
+
+    def _trigger_static_audit_action(self) -> None:
+        if self._current_entry is None or self._current_entry.finding is None:
+            return
+        suspects = self._current_entry.finding.finding.suspected_mods
+        if not suspects:
+            return
+        self.context.request_navigation(
+            "conflicts",
+            {"tab": "static_audit", "ref": suspects[0], "auto_run": True},
+        )
 
     def _copy_excerpt(self) -> None:
         if self._current_entry is None or not self._current_entry.excerpt:
@@ -1038,6 +1124,10 @@ class DiagnosticsPage(QWidget):
         self.detail_explanation_title.setText(self.context.tr("ui.c.diagnostics.column_detail"))
         self.detail_excerpt_title.setText(self.context.tr("ui.c.diagnostics.excerpt_title"))
         self.detail_suggestion_title.setText(self.context.tr("ui.c.diagnostics.column_suggestion"))
+        audit_btn_text = self.context.tr("ui.c.diagnostics.run_static_audit")
+        if audit_btn_text == "ui.c.diagnostics.run_static_audit":
+            audit_btn_text = "对嫌疑 Mod 运行静态检查"
+        self.static_audit_action_button.setText(audit_btn_text)
         self.copy_excerpt_button.setText(self.context.tr("ui.c.diagnostics.copy_excerpt"))
         self.issues_list.setHeaderLabels(
             [

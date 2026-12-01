@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import re
 from bisect import bisect_left
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import combinations
 from pathlib import PurePosixPath
@@ -19,6 +20,7 @@ from goh_mm.core.models import (
     ModRef,
     OverlapPair,
     VfsConflict,
+    VfsDeleteConflict,
     VfsDiff,
     VfsDiffSide,
 )
@@ -104,6 +106,129 @@ def _path_severity(vfs_path: str) -> ConflictSeverity:
         if any(re.search(pattern, vfs_path, re.IGNORECASE) for pattern in rule.patterns):
             return rule.severity
     return ConflictSeverity.LOW
+
+
+def normalize_delete_prefix(raw_rule: str) -> str:
+    """将 mod.info 的 `{delete "..."}` 路径归一化为 VFS 逻辑前缀，折叠 `.` / `..` / 多余斜杠。"""
+    cleaned = raw_rule.strip().replace("\\", "/")
+    trailing_slash = cleaned.endswith("/")
+    parts: list[str] = []
+    for part in cleaned.split("/"):
+        if part in ("", "."):
+            continue
+        if part == "..":
+            if parts:
+                parts.pop()
+            continue
+        parts.append(part.casefold())
+    if parts and parts[0] == "resource":
+        parts = parts[1:]
+    if not parts:
+        return ""
+    joined = "/".join(parts)
+    return f"{joined}/" if trailing_slash else joined
+
+
+def _matches_delete_prefix(vfs_path: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    if prefix.endswith("/"):
+        return vfs_path.startswith(prefix)
+    return vfs_path == prefix or vfs_path.startswith(f"{prefix}/")
+
+
+def _subsystem_for_path(vfs_path: str) -> tuple[str, str]:
+    lowered = vfs_path.casefold()
+    if lowered.startswith("set/breed/presets/perks/"):
+        return "兵种全局属性宏", "覆写全局血量/技能/专精定义，可能引发 civilian 等全局宏丢失。"
+    if lowered in {
+        "set/ballistics.set",
+        "set/small_firearms_accuracy.inc",
+        "set/entitymanager.set",
+        "set/difficulty/difficulty_generic.inc",
+        "set/stuff/.presets",
+    }:
+        return (
+            "核心弹道与全局规则",
+            "修改底层弹道、射击精度、实体管理器或全局预设，多 Mod 同时改动易致数值异常或报错。",
+        )
+    if "roster_conquest.set" in lowered or lowered.startswith("set/multiplayer/units/conquest/"):
+        return (
+            "征服模式花名册",
+            "修改征服兵种/班组花名册，后加载者会覆盖前者的新增单位，导致买兵菜单缺失。",
+        )
+    if lowered.startswith("set/dynamic_campaign/unit_research_"):
+        return (
+            "动态征服科研树",
+            "修改科研树节点与位置，覆盖后会导致前置 Mod 新增班组无法解锁或坐标错乱。",
+        )
+    if lowered.startswith("script/multiplayer/"):
+        return (
+            "多人与模式脚本",
+            "覆写游戏模式或 AI 行为脚本，同时修改同一逻辑文件时只有最后挂载方生效。",
+        )
+    if lowered.startswith("set/ability/veterancy"):
+        return "老兵等级与加成", "调整单位经验等级属性曲线，后挂载 Mod 的数值表将完全取代前者。"
+    if lowered.startswith("set/breed/"):
+        return "兵种属性定义", "修改单兵生命、装备背包、技能与皮肤引用，覆盖后仅保留后挂载方设定。"
+    if lowered.startswith("set/stuff/"):
+        return "武器与物品属性", "修改武器射程、穿深、弹药或消耗品参数，后挂载方完全接管该条目。"
+    if lowered.startswith("entity/"):
+        return "载具与建筑实体", "覆盖单位模型、装甲组件、乘员位或碰撞体积定义。"
+    if lowered.startswith("map/"):
+        return "地图与任务场景", "覆写地图或任务逻辑文件。"
+    if lowered.startswith("interface/") or lowered.endswith("video_bkg.dds"):
+        return "界面布局与视觉资源", "覆盖菜单界面、兵牌图标或主界面背景。"
+    if lowered.startswith("localizations") or lowered.endswith((".po", ".pot")):
+        return "文本与本地化词典", "覆盖文本翻译文件；一般仅影响界面显示文案。"
+    if lowered.endswith((".dds", ".tga", ".png")):
+        return "贴图与图标资源", "覆盖材质贴图或图标，后加载方决定最终显示效果。"
+    if lowered.endswith((".wav", ".ogg")):
+        return "音效与语音资源", "覆盖音频资源，通常风险较低。"
+    return "通用游戏资源", "同一 VFS 路径被多个激活模组同时提供，遵循 Last Mounted Wins 规则。"
+
+
+@dataclass(frozen=True, slots=True)
+class ConflictExplanation:
+    """面向用户决策参考的结构化冲突解读。"""
+
+    subsystem: str
+    impact_summary: str
+    winner_effect: str
+    vanilla_impact: str
+    reorder_advice: str
+
+
+def explain_conflict(conflict: VfsConflict) -> ConflictExplanation:
+    """生成可直接展示在 UI 详情卡中的结构化冲突解读。"""
+    subsystem, impact_summary = _subsystem_for_path(conflict.vfs_path)
+    if conflict.category == "critical_global" and "高重叠" in conflict.reason:
+        impact_summary = (
+            f"{impact_summary}（检测到双模组高比例重叠，"
+            "疑似同一模组的本地副本与创意工坊订阅同时启用）"
+        )
+    losers_text = "、".join(str(item) for item in conflict.losers)
+    winner_effect = f"当前由后加载的 {conflict.winner} 完全生效，覆盖前置模组：{losers_text}。"
+    if conflict.overrides_vanilla:
+        source_hint = f"（原版来源：{conflict.vanilla_source}）" if conflict.vanilla_source else ""
+        vanilla_impact = f"该路径同时覆盖了游戏原版文件{source_hint}。"
+    else:
+        vanilla_impact = "该路径为模组新增文件，未覆盖游戏原版资源。"
+    if conflict.losers:
+        reorder_advice = (
+            f"若希望保留 {conflict.losers[-1]} 的改动，可点击下方「反转顺序」"
+            f"将其移到 {conflict.winner} 下方（越靠下优先级越高）；"
+            "若两者改动互补（如花名册/科研树），建议使用三方 Diff 人工合并或只保留其一。"
+        )
+    else:
+        reorder_advice = "可通过三方 Diff 核对具体差异行数。"
+    return ConflictExplanation(
+        subsystem=subsystem,
+        impact_summary=impact_summary,
+        winner_effect=winner_effect,
+        vanilla_impact=vanilla_impact,
+        reorder_advice=reorder_advice,
+    )
 
 
 class ConflictService:
@@ -192,6 +317,108 @@ class ConflictService:
                 key=lambda item: (
                     -_SEVERITY_RANK[item.severity],
                     item.vfs_path,
+                ),
+            )
+        )
+
+    def analyze_deletes(
+        self,
+        active_refs: Sequence[ModRef],
+        delete_rules_by_ref: Mapping[ModRef, Sequence[str]],
+    ) -> tuple[VfsDeleteConflict, ...]:
+        """分析后加载 Mod 的 `{delete}` 前缀对前置 Mod 及原版目录的抹除影响。"""
+        active = _unique_active(active_refs)
+        if not active:
+            return ()
+        paths_by_ref = {ref: self.index.paths_for_source(str(ref)) for ref in active}
+        vanilla_paths = self.index.paths_for_source("vanilla")
+        results: list[VfsDeleteConflict] = []
+
+        for position, deleter in enumerate(active):
+            raw_rules = delete_rules_by_ref.get(deleter, ())
+            if not raw_rules:
+                continue
+            preceding = active[:position]
+            seen_prefixes: set[str] = set()
+            for raw_rule in raw_rules:
+                prefix = normalize_delete_prefix(raw_rule)
+                if not prefix or prefix in seen_prefixes:
+                    continue
+                seen_prefixes.add(prefix)
+                vanilla_matched = [
+                    path for path in vanilla_paths if _matches_delete_prefix(path, prefix)
+                ]
+                vanilla_hits = len(vanilla_matched)
+                overrides_vanilla = vanilla_hits > 0
+                raw_sev = _path_severity(prefix)
+                dir_sev = _path_severity(prefix if prefix.endswith("/") else f"{prefix}/")
+                base_severity = (
+                    dir_sev if _SEVERITY_RANK[dir_sev] > _SEVERITY_RANK[raw_sev] else raw_sev
+                )
+                for path in vanilla_matched:
+                    path_sev = _path_severity(path)
+                    if _SEVERITY_RANK[path_sev] > _SEVERITY_RANK[base_severity]:
+                        base_severity = path_sev
+                any_mod_hit = False
+
+                for prior_ref in preceding:
+                    matched = sorted(
+                        path
+                        for path in paths_by_ref[prior_ref]
+                        if _matches_delete_prefix(path, prefix)
+                    )
+                    if not matched:
+                        continue
+                    any_mod_hit = True
+                    hit_critical = base_severity is ConflictSeverity.CRITICAL or any(
+                        _path_severity(path) is ConflictSeverity.CRITICAL for path in matched
+                    )
+                    severity = ConflictSeverity.CRITICAL if hit_critical else ConflictSeverity.HIGH
+                    results.append(
+                        VfsDeleteConflict(
+                            deleter=deleter,
+                            delete_rule=raw_rule,
+                            normalized_prefix=prefix,
+                            severity=severity,
+                            affected_mod=prior_ref,
+                            affected_count=len(matched),
+                            sample_paths=tuple(matched[:5]),
+                            overrides_vanilla=overrides_vanilla,
+                            reason=(
+                                f'{deleter} 声明 {{delete "{raw_rule}"}}，'
+                                f"在加载顺序上位于 {prior_ref} 之后，"
+                                f"将抹除其 {len(matched)} 个前置文件。"
+                            ),
+                        )
+                    )
+
+                if not any_mod_hit and overrides_vanilla:
+                    results.append(
+                        VfsDeleteConflict(
+                            deleter=deleter,
+                            delete_rule=raw_rule,
+                            normalized_prefix=prefix,
+                            severity=ConflictSeverity.LOW,
+                            affected_mod=None,
+                            affected_count=vanilla_hits,
+                            sample_paths=(),
+                            overrides_vanilla=True,
+                            reason=(
+                                f'{deleter} 声明 {{delete "{raw_rule}"}}，'
+                                f"将从游戏虚拟文件系统中清空 {vanilla_hits} 个原版条目"
+                                "（如全换代模组屏蔽原版单位）。"
+                            ),
+                        )
+                    )
+
+        return tuple(
+            sorted(
+                results,
+                key=lambda item: (
+                    -_SEVERITY_RANK[item.severity],
+                    item.affected_mod is None,
+                    item.normalized_prefix,
+                    str(item.deleter),
                 ),
             )
         )

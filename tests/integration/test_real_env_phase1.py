@@ -158,7 +158,11 @@ def test_real_steam_discovery_and_catalogue_match_physical_sources(
     )
     assert {item.folder_path.resolve() for item in catalogue.records} == physical_paths
     for diagnostic in catalogue.diagnostics:
-        assert diagnostic.code == "missing-mod-info"
+        assert diagnostic.code in {
+            "missing-mod-info",
+            "workshop-orphaned-folder",
+            "nested-mod-folder",
+        }
         assert not (diagnostic.path / "mod.info").is_file()
     for record in catalogue.records:
         if record.ref.source.value == "workshop":

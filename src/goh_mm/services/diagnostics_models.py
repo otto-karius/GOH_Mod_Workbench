@@ -32,6 +32,8 @@ CrashEvidenceKind = Literal[
     "access_violation",
     "gui_stack",
     "version_header",
+    "call_stack",
+    "error_context",
 ]
 CrashSaveAssociationStatus = Literal[
     "no_save_reports",
@@ -197,6 +199,17 @@ class DiagnosticFinding:
 
 
 @dataclass(frozen=True, slots=True)
+class MountedModsComparison:
+    """game.log 最后启动实际挂载模组列表与当前 options.set 的对比结果。"""
+
+    log_tokens: tuple[str, ...]
+    options_tokens: tuple[str, ...]
+    matches_current_options: bool
+    only_in_log: tuple[str, ...]
+    only_in_options: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class DiagnosticsReport:
     """一次日志、渲染环境和缓存体检的冻结结果。"""
 
@@ -208,6 +221,8 @@ class DiagnosticsReport:
     issues: tuple[DiagnosticsIssue, ...]
     scanned_at: int
     crash_evidence: tuple[CrashEvidence, ...] = ()
+    mounted_comparison: MountedModsComparison | None = None
+    steam_shader_cache: CacheInfo | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -237,6 +252,7 @@ __all__ = [
     "DiagnosticFinding",
     "DiagnosticsIssue",
     "DiagnosticsReport",
+    "MountedModsComparison",
     "RenderSettings",
     "SaveBaselineSource",
     "SaveBindingDifference",

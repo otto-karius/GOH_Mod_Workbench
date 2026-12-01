@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "goh-mod-workbench"
-version = "1.5.0"
+version = "1.6.0"
 description = "Call to Arms - Gates of Hell 新一代桌面模组管理器与诊断工作台"
 readme = "README.md"
 requires-python = ">=3.12"

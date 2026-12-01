@@ -122,14 +122,11 @@ def main() -> int:
     if arguments.pending_update and arguments.page != "mods":
         parser.error("待更新展示夹具必须与 --page mods 一起使用。")
     root = Path(__file__).resolve().parents[1]
-    evidence_path = root / "docs/evidence/real-environment.json"
-    observed = (
-        json.loads(evidence_path.read_text(encoding="utf-8")) if evidence_path.is_file() else {}
+    observed = json.loads(
+        (root / "docs/evidence/real-environment.json").read_text(encoding="utf-8")
     )
     protected = tuple(
-        Path(observed[key]).resolve()
-        for key in ("game_root", "workshop_root", "docs_root")
-        if key in observed
+        Path(observed[key]).resolve() for key in ("game_root", "workshop_root", "docs_root")
     )
     destination = arguments.output.resolve()
     if any(destination == path or destination.is_relative_to(path) for path in protected):
@@ -138,15 +135,12 @@ def main() -> int:
     _install_protection(protected)
     os.environ["APPDATA"] = str(destination / "appdata")
     paths = AppPaths.discover(app_dir=destination, create=True)
-    game_path = protected[0] if len(protected) == 3 else destination / "fake_game"
-    workshop_path = protected[1] if len(protected) == 3 else destination / "fake_workshop"
-    docs_path = protected[2] if len(protected) == 3 else destination / "fake_docs"
     config = replace(
         AppConfig.default(),
         paths=ConfigPaths(
-            game_path=game_path,
-            workshop_path=workshop_path,
-            docs_path=docs_path,
+            game_path=protected[0],
+            workshop_path=protected[1],
+            docs_path=protected[2],
             active_profile_id="1000000001",
         ),
         ui=replace(

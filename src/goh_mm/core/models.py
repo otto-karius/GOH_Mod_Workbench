@@ -129,6 +129,9 @@ class ModInfo:
     file_id: str | None = None
     reserved_fields: tuple[tuple[str, tuple[str, ...]], ...] = ()
     reserved_blocks: tuple[GemBlock, ...] = ()
+    delete_paths: tuple[str, ...] = ()
+    image: str | None = None
+    parse_warnings: tuple[str, ...] = ()
 
     @property
     def reserved_ast(self) -> tuple[GemBlock, ...]:
@@ -156,6 +159,7 @@ class ModRecord:
     folder_name_issue: str | None = None
     workshop_meta: WorkshopMeta | None = None
     file_id: str | None = None
+    delete_paths: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,6 +174,21 @@ class VfsConflict:
     losers: tuple[ModRef, ...]
     overrides_vanilla: bool
     vanilla_source: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VfsDeleteConflict:
+    """后加载模组的 `{delete}` 指令对前置模组或原版域造成的抹除冲突。"""
+
+    deleter: ModRef
+    delete_rule: str
+    normalized_prefix: str
+    severity: ConflictSeverity
+    affected_mod: ModRef | None
+    affected_count: int
+    sample_paths: tuple[str, ...]
+    overrides_vanilla: bool
+    reason: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -530,6 +549,14 @@ class SafetySettings:
 
 
 @dataclass(frozen=True, slots=True)
+class UpdateSettings:
+    """软件更新检查偏好。"""
+
+    auto_check_on_startup: bool = False
+    ignored_version: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class AppConfig:
     """应用配置根模型。"""
 
@@ -539,6 +566,7 @@ class AppConfig:
     launcher: LauncherSettings
     safety: SafetySettings
     presets: tuple[PresetRecord, ...] = ()
+    update: UpdateSettings = UpdateSettings()
 
     @classmethod
     def default(cls) -> AppConfig:
@@ -549,6 +577,7 @@ class AppConfig:
             ui=UiSettings(),
             launcher=LauncherSettings(),
             safety=SafetySettings(),
+            update=UpdateSettings(),
         )
 
 
@@ -786,6 +815,7 @@ def app_config_from_dict(data: Mapping[str, Any]) -> AppConfig:
     ui_raw = _mapping_section(data, "ui")
     launcher_raw = _mapping_section(data, "launcher")
     safety_raw = _mapping_section(data, "safety")
+    update_raw = _mapping_section(data, "update")
 
     geometry_raw = ui_raw.get("window_geometry")
     if geometry_raw is None:
@@ -899,6 +929,16 @@ def app_config_from_dict(data: Mapping[str, Any]) -> AppConfig:
             ),
         ),
         presets=tuple(parsed_presets),
+        update=UpdateSettings(
+            auto_check_on_startup=_boolean_value(
+                update_raw.get("auto_check_on_startup", False),
+                "update.auto_check_on_startup",
+            ),
+            ignored_version=_optional_string(
+                update_raw.get("ignored_version"),
+                "update.ignored_version",
+            ),
+        ),
     )
 
 

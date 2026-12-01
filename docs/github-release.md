@@ -34,7 +34,7 @@ GitHub 自动生成的 “Source code (zip)” 是源码快照，不是可以运
 打开 PowerShell，进入本项目根目录。下面的路径只是示例，应替换成自己的实际路径：
 
 ```powershell
-cd "C:\你的路径\GOH_Mod_Workbench"
+cd "C:\你的路径\GoH_Mod_Manager"
 git init
 git branch -M main
 git status --short
@@ -115,17 +115,20 @@ git push -u origin main
 
 ## 发布前同步版本号
 
-当前版本号有两个来源，发布前必须同时修改：
+当前版本号有三个来源，发布前必须同时修改（已由 `check_release_contract.py` 强制校验）：
 
 - `pyproject.toml` 的 `project.version`
+- `src/goh_mm/__init__.py` 的 `__version__`
 - `packaging/build_exe.py` 的 `APP_VERSION`
 
-例如两者都改为 `1.5.0`，GitHub tag 使用 `v1.5.0`。脚本会自动拒绝版本不一致、tag 与源码不一致或产物命名不一致的情况。
+例如三者都改为 `1.6.0`，GitHub tag 使用 `v1.6.0`。脚本会自动拒绝版本不一致、tag 与源码不一致或产物命名不一致的情况。
+
+官方发布仓库：`https://github.com/otto-karius/GOH_Mod_Workbench`（应用设置页「检测更新」默认对接此仓库）。
 
 提交源码后，本地可以先运行契约预检：
 
 ```powershell
-uv run python scripts/check_release_contract.py --version 1.5.0
+uv run python scripts/check_release_contract.py --version 1.6.0
 ```
 
 ## 本机一键生成 Release 文件

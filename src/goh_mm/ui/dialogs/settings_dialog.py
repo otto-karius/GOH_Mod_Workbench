@@ -24,6 +24,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QLineEdit,
     QMessageBox,
+    QPlainTextEdit,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -40,9 +41,11 @@ from goh_mm.core.models import (
     LauncherSettings,
     SafetySettings,
     UiSettings,
+    UpdateSettings,
 )
 from goh_mm.core.resource_paths import resource_path
 from goh_mm.core.steam_discovery import SteamDiscovery
+from goh_mm.services.update_service import UpdateCheckResult
 from goh_mm.ui.theme import PRESET_ACCENT_COLORS, normalize_accent_color
 
 if TYPE_CHECKING:
@@ -116,6 +119,7 @@ class SettingsDialog(QDialog):
         path_validator: PathValidator | None = None,
         legacy_importer: LegacyImporter | None = None,
         unsaved_choice: UnsavedChoice | None = None,
+        update_checker: Callable[[], UpdateCheckResult] | None = None,
     ) -> None:
         super().__init__(parent)
         self.context = context
@@ -126,6 +130,13 @@ class SettingsDialog(QDialog):
             lambda source: config_service.import_legacy(source)
         )
         self.unsaved_choice = unsaved_choice or self._ask_unsaved
+        self.update_checker = update_checker or (
+            lambda: context.facade.check_for_updates(current_version=APP_VERSION)
+        )
+        self._last_update_result: UpdateCheckResult | None = None
+        self._ignored_version: str | None = context.state.config.update.ignored_version
+        self._checking_update = False
+        self._closed = False
         self._loading = False
         self._saved = False
         self._saving = False
@@ -525,6 +536,63 @@ class SettingsDialog(QDialog):
         card_layout.addSpacing(4)
         card_layout.addWidget(self.about_desc_label, 0, Qt.AlignmentFlag.AlignHCenter)
 
+        update_box = QFrame(card)
+        update_box.setObjectName("aboutUpdatePanel")
+        update_layout = QVBoxLayout(update_box)
+        update_layout.setContentsMargins(14, 12, 14, 12)
+        update_layout.setSpacing(8)
+
+        update_header = QHBoxLayout()
+        update_header.setSpacing(8)
+        self.check_update_button = QPushButton(update_box)
+        self.check_update_button.setObjectName("checkUpdateButton")
+        self.check_update_button.setProperty("primary", True)
+        self.check_update_button.clicked.connect(self.check_for_updates)
+        self.auto_check_update_check = QCheckBox(update_box)
+        self.auto_check_update_check.setObjectName("autoCheckUpdateCheck")
+        update_header.addWidget(self.check_update_button)
+        update_header.addWidget(self.auto_check_update_check, 1)
+        update_layout.addLayout(update_header)
+
+        self.update_status_label = QLabel(update_box)
+        self.update_status_label.setObjectName("updateStatusLabel")
+        self.update_status_label.setWordWrap(True)
+        update_layout.addWidget(self.update_status_label)
+
+        self.update_sha256_label = QLabel(update_box)
+        self.update_sha256_label.setObjectName("MonoValue")
+        self.update_sha256_label.setWordWrap(True)
+        self.update_sha256_label.setTextInteractionFlags(
+            Qt.TextInteractionFlag.TextSelectableByMouse
+        )
+        self.update_sha256_label.hide()
+        update_layout.addWidget(self.update_sha256_label)
+
+        self.update_notes_view = QPlainTextEdit(update_box)
+        self.update_notes_view.setObjectName("updateNotesView")
+        self.update_notes_view.setReadOnly(True)
+        self.update_notes_view.setMaximumHeight(110)
+        self.update_notes_view.hide()
+        update_layout.addWidget(self.update_notes_view)
+
+        update_actions = QHBoxLayout()
+        update_actions.setSpacing(8)
+        self.open_release_button = QPushButton(update_box)
+        self.open_release_button.setObjectName("openReleasePageButton")
+        self.open_release_button.clicked.connect(self._open_release_page)
+        self.open_release_button.hide()
+        self.ignore_update_button = QPushButton(update_box)
+        self.ignore_update_button.setObjectName("ignoreUpdateButton")
+        self.ignore_update_button.clicked.connect(self._ignore_latest_version)
+        self.ignore_update_button.hide()
+        update_actions.addWidget(self.open_release_button)
+        update_actions.addWidget(self.ignore_update_button)
+        update_actions.addStretch(1)
+        update_layout.addLayout(update_actions)
+
+        card_layout.addSpacing(8)
+        card_layout.addWidget(update_box)
+
         outer.addWidget(card, 0, Qt.AlignmentFlag.AlignHCenter)
         outer.addStretch(1)
         self.tabs.addTab(page, "")
@@ -554,6 +622,8 @@ class SettingsDialog(QDialog):
             self.safe_check.setChecked(config.launcher.safe_reset_cfg)
             self.snapshot_limit_spin.setValue(config.safety.max_snapshots_per_profile)
             self.block_write_check.setChecked(True)
+            self.auto_check_update_check.setChecked(config.update.auto_check_on_startup)
+            self._ignored_version = config.update.ignored_version
             self.game_path_edit.setText(
                 str(config.paths.game_path) if config.paths.game_path else ""
             )
@@ -691,6 +761,19 @@ class SettingsDialog(QDialog):
                 "《战争号令：地狱之门》一站式模组管理、冲突排查与存档诊断工具。",
             )
         )
+        self.check_update_button.setText(
+            self._tr_fallback("ui.d.settings.check_update", "检查更新")
+        )
+        self.auto_check_update_check.setText(
+            self._tr_fallback("ui.d.settings.auto_check_update", "启动时自动静默检查更新")
+        )
+        self.open_release_button.setText(
+            self._tr_fallback("ui.d.settings.open_release_page", "前往下载页")
+        )
+        self.ignore_update_button.setText(
+            self._tr_fallback("ui.d.settings.ignore_update", "忽略此版本")
+        )
+        self._render_update_result()
         self.save_button.setText(tr("ui.d.settings.save"))
         self.cancel_button.setText(tr("ui.d.common.cancel"))
         self._render_path_statuses()
@@ -716,6 +799,151 @@ class SettingsDialog(QDialog):
             lambda _job: fill_values(),
             on_success=self._apply_detected_paths,
             on_finished=lambda _status: self.detect_paths_button.setEnabled(True),
+        )
+
+    def check_for_updates(self) -> None:
+        """在后台查询 GitHub 最新 Release 并展示摘要（方案 A）。"""
+        if self._checking_update:
+            return
+        self._checking_update = True
+        self.check_update_button.setEnabled(False)
+        self.update_status_label.setText(
+            self._tr_fallback("ui.d.settings.update_checking", "正在连接 GitHub 检查更新…")
+        )
+        checker = self.update_checker
+        accepted = self.context.run_job(
+            "ui.d.settings.check_update",
+            lambda _job: checker(),
+            on_success=self._on_update_checked,
+            on_error=self._on_update_error,
+            on_finished=self._on_update_finished,
+        )
+        if not accepted:
+            self._checking_update = False
+            self.check_update_button.setEnabled(True)
+
+    def _on_update_checked(self, result: object) -> None:
+        if self._closed:
+            return
+        if isinstance(result, UpdateCheckResult):
+            self._last_update_result = result
+            self._render_update_result()
+
+    def _on_update_error(self, message: str) -> None:
+        if self._closed:
+            return
+        self._last_update_result = UpdateCheckResult(
+            status="error",
+            current_version=APP_VERSION,
+            error_message=message,
+        )
+        self._render_update_result()
+
+    def _on_update_finished(self, _status: str) -> None:
+        if self._closed:
+            return
+        self._checking_update = False
+        self.check_update_button.setEnabled(True)
+
+    def _render_update_result(self) -> None:
+        result = self._last_update_result
+        if result is None:
+            if not self._checking_update:
+                self.update_status_label.setText(
+                    self._tr_fallback(
+                        "ui.d.settings.update_idle",
+                        "点击“检查更新”可从 GitHub Releases 查询新版本。",
+                    )
+                )
+            self.update_sha256_label.hide()
+            self.update_notes_view.hide()
+            self.open_release_button.hide()
+            self.ignore_update_button.hide()
+            return
+        if result.status == "up_to_date":
+            text = self.context.tr(
+                "ui.d.settings.update_up_to_date",
+                version=result.current_version,
+            )
+            if text == "ui.d.settings.update_up_to_date":
+                text = f"当前已是最新版本（v{result.current_version}）。"
+            self.update_status_label.setText(text)
+            self.update_sha256_label.hide()
+            self.update_notes_view.hide()
+            self.open_release_button.setVisible(bool(result.release_url))
+            self.ignore_update_button.hide()
+            return
+        if result.status == "update_available":
+            text = self.context.tr(
+                "ui.d.settings.update_available",
+                latest=result.latest_version or "",
+                current=result.current_version,
+            )
+            if text == "ui.d.settings.update_available":
+                text = f"发现新版本 v{result.latest_version}（当前 v{result.current_version}）。"
+            if self._ignored_version and result.latest_version == self._ignored_version:
+                ignored_hint = self._tr_fallback(
+                    "ui.d.settings.update_ignored_badge", "已忽略此版本提醒"
+                )
+                text = f"{text} [{ignored_hint}]"
+            self.update_status_label.setText(text)
+            if result.sha256_text:
+                self.update_sha256_label.setText(f"SHA-256: {result.sha256_text}")
+                self.update_sha256_label.show()
+            else:
+                self.update_sha256_label.hide()
+            if result.notes:
+                self.update_notes_view.setPlainText(result.notes)
+                self.update_notes_view.show()
+            else:
+                self.update_notes_view.hide()
+            self.open_release_button.setVisible(bool(result.release_url))
+            self.ignore_update_button.setVisible(bool(result.latest_version))
+            return
+
+        err_text = self.context.tr(
+            "ui.d.settings.update_failed",
+            error=result.error_message or "",
+        )
+        if err_text == "ui.d.settings.update_failed":
+            err_text = f"检查更新失败：{result.error_message or ''}"
+        self.update_status_label.setText(err_text)
+        self.update_sha256_label.hide()
+        self.update_notes_view.hide()
+        self.open_release_button.setVisible(bool(result.release_url))
+        self.ignore_update_button.hide()
+
+    def _open_release_page(self) -> None:
+        url = (
+            self._last_update_result.release_url
+            if self._last_update_result and self._last_update_result.release_url
+            else "https://github.com/otto-karius/GOH_Mod_Workbench/releases"
+        )
+        res = self.context.opener.open_web_url(url)
+        if not res.ok and res.error:
+            self.context.error.emit(res.error)
+
+    def _ignore_latest_version(self) -> None:
+        if self._last_update_result is None or not self._last_update_result.latest_version:
+            return
+        target_version = self._last_update_result.latest_version
+        self._ignored_version = target_version
+        self._render_update_result()
+        if self.context.busy:
+            return
+        facade = self.context.facade
+        expected_revision = facade.state.revision
+        persisted_auto_check = facade.state.config.update.auto_check_on_startup
+        self.context.run_job(
+            "ui.d.settings.ignore_update",
+            lambda _job: facade.update_settings(
+                update=UpdateSettings(
+                    auto_check_on_startup=persisted_auto_check,
+                    ignored_version=target_version,
+                ),
+                expected_revision=expected_revision,
+            ),
+            mutating=True,
         )
 
     def _apply_detected_paths(self, values: _PathFill) -> None:
@@ -863,6 +1091,10 @@ class SettingsDialog(QDialog):
                 ui=ui,
                 launcher=launcher,
                 safety=safety,
+                update=UpdateSettings(
+                    auto_check_on_startup=self.auto_check_update_check.isChecked(),
+                    ignored_version=self._ignored_version,
+                ),
                 expected_revision=facade.state.revision,
             )
             if target_profile_id is not None and target_profile_id != current_profile_id:
@@ -1346,10 +1578,12 @@ class SettingsDialog(QDialog):
             combo.setCurrentIndex(index)
 
     def _disconnect_context(self, _result: int) -> None:
+        self._closed = True
         self._path_status_timer.stop()
         if self._path_status_job_key is not None:
             self.context.cancel_job(self._path_status_job_key)
             self._path_status_job_key = None
+        self.context.cancel_job("ui.d.settings.check_update")
         with contextlib.suppress(RuntimeError, TypeError):
             self.context.language_changed.disconnect(self.retranslate_ui)
         with contextlib.suppress(RuntimeError, TypeError):

@@ -119,8 +119,16 @@ class SteamDiscovery:
         manifest = self.parse_app_manifest(manifest_path)
         docs_root = self.discover_goh_documents()
         login_nicknames = self.discover_steam_nicknames(steam_root)
+        most_recent_steam32 = self.discover_most_recent_steam32(steam_root)
         profiles = self.discover_profiles(docs_root, login_nicknames)
-        active_profile = max(profiles, key=lambda item: item.modified_at, default=None)
+        active_profile = max(
+            profiles,
+            key=lambda item: (
+                item.modified_at,
+                1 if most_recent_steam32 and item.profile_id == most_recent_steam32 else 0,
+            ),
+            default=None,
+        )
         game_version = active_profile.game_version if active_profile else None
         if game_version is None:
             game_version = next(
@@ -311,30 +319,62 @@ class SteamDiscovery:
                         nicknames[str(steam32)] = nickname
         return nicknames
 
+    def discover_most_recent_steam32(self, steam_root: Path) -> str | None:
+        """解析 `loginusers.vdf` 中 `MostRecent == 1` 的 Steam32 ID。"""
+        loginusers_path = steam_root / "config" / "loginusers.vdf"
+        if not loginusers_path.is_file():
+            return None
+        try:
+            parsed = _load_vdf(loginusers_path)
+        except SteamDiscoveryError:
+            return None
+        users = _casefold_value(parsed, "users")
+        if not isinstance(users, Mapping):
+            return None
+        for steam_id, raw_user in cast(Mapping[str, Any], users).items():
+            if not isinstance(raw_user, Mapping):
+                continue
+            most_recent = _clean_vdf_value(
+                _casefold_value(cast(Mapping[str, Any], raw_user), "MostRecent") or ""
+            )
+            if most_recent == "1" and str(steam_id).isdigit():
+                steam32 = int(str(steam_id)) - 76561197960265728
+                if steam32 > 0:
+                    return str(steam32)
+        return None
+
     def discover_profiles(
         self,
         goh_docs: Path,
         nicknames: Mapping[str, str] | None = None,
     ) -> tuple[ProfileInfo, ...]:
-        """枚举包含 `options.set` 的 Profile，并读取各自游戏版本。"""
-        profiles_root = goh_docs / "profiles"
-        if not profiles_root.is_dir():
-            return ()
-        found: list[ProfileInfo] = []
-        for profile_dir in profiles_root.iterdir():
-            options_path = profile_dir / "options.set"
-            if not profile_dir.is_dir() or not options_path.is_file():
+        """枚举包含 `options.set` 的 Profile（含 `%LOCALAPPDATA%\\digitalmindsoft` 回退）。"""
+        candidate_roots = [goh_docs / "profiles"]
+        local_app_data = getattr(self, "environ", {}).get("LOCALAPPDATA")
+        if local_app_data:
+            fallback_root = Path(local_app_data) / "digitalmindsoft" / "gates of hell" / "profiles"
+            if fallback_root not in candidate_roots:
+                candidate_roots.append(fallback_root)
+
+        found_by_id: dict[str, ProfileInfo] = {}
+        for profiles_root in candidate_roots:
+            if not profiles_root.is_dir():
                 continue
-            game_version: str | None = None
-            settings_path = profile_dir / "settings.set"
-            if settings_path.is_file():
-                try:
-                    game_version = parse_settings_game_version(settings_path.read_bytes())
-                except (OSError, GemParseError, GemEncodingError):
-                    game_version = None
-            profile_id = profile_dir.name
-            found.append(
-                ProfileInfo(
+            for profile_dir in profiles_root.iterdir():
+                options_path = profile_dir / "options.set"
+                if not profile_dir.is_dir() or not options_path.is_file():
+                    continue
+                profile_id = profile_dir.name
+                if profile_id in found_by_id:
+                    continue
+                game_version: str | None = None
+                settings_path = profile_dir / "settings.set"
+                if settings_path.is_file():
+                    try:
+                        game_version = parse_settings_game_version(settings_path.read_bytes())
+                    except (OSError, GemParseError, GemEncodingError):
+                        game_version = None
+                found_by_id[profile_id] = ProfileInfo(
                     profile_id=profile_id,
                     options_path=options_path,
                     nickname=(nicknames or {}).get(profile_id),
@@ -342,8 +382,7 @@ class SteamDiscovery:
                     modified_at=options_path.stat().st_mtime,
                     game_version=game_version,
                 )
-            )
-        return tuple(sorted(found, key=lambda item: item.profile_id.casefold()))
+        return tuple(sorted(found_by_id.values(), key=lambda item: item.profile_id.casefold()))
 
     def discover_game_version(self, game_root: Path, goh_docs: Path) -> str | None:
         """优先读取 Windows exe 版本资源，其次读取 `game.log` 首部。"""
