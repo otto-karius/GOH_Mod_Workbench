@@ -31,6 +31,44 @@ from goh_mm.core.windows_security import (
 from goh_mm.services.archive_support import assert_no_link_components
 from goh_mm.services.workbench_models import LaunchRequest, LaunchResult, ShortcutResult
 
+# WScript.Shell can lose non-ANSI paths on English Windows. Use IShellLinkW
+# and pass only environment variables to the fixed PowerShell script.
+_SHELL_LINK = """
+$ErrorActionPreference = 'Stop'
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.ComTypes;
+[ComImport, Guid("00021401-0000-0000-C000-000000000046")]
+class ShellLink {}
+
+[ComImport, Guid("000214F9-0000-0000-C000-000000000046"),
+ InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+interface IShellLinkW {
+    void GetPath([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+                 int size, IntPtr findData, uint flags);
+    void GetIDList(out IntPtr pidl);
+    void SetIDList(IntPtr pidl);
+    void GetDescription(IntPtr text, int size);
+    void SetDescription([MarshalAs(UnmanagedType.LPWStr)] string text);
+    void GetWorkingDirectory(IntPtr path, int size);
+    void SetWorkingDirectory([MarshalAs(UnmanagedType.LPWStr)] string path);
+    void GetArguments([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder args, int size);
+    void SetArguments([MarshalAs(UnmanagedType.LPWStr)] string args);
+    void GetHotkey(out short key);
+    void SetHotkey(short key);
+    void GetShowCmd(out int cmd);
+    void SetShowCmd(int cmd);
+    void GetIconLocation([Out, MarshalAs(UnmanagedType.LPWStr)] StringBuilder path,
+                         int size, out int index);
+    void SetIconLocation([MarshalAs(UnmanagedType.LPWStr)] string path, int index);
+    void SetRelativePath([MarshalAs(UnmanagedType.LPWStr)] string path, uint reserved);
+    void Resolve(IntPtr hwnd, uint flags);
+    void SetPath([MarshalAs(UnmanagedType.LPWStr)] string path);
+}
+"""
+
 LaunchMode = Literal["steam", "exe"]
 logger = logging.getLogger(__name__)
 _CREATE_NO_WINDOW = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
@@ -300,7 +338,7 @@ class LauncherService:
         output.parent.mkdir(parents=True, exist_ok=True)
         assert_no_link_components(output.parent)
         descriptor, temporary_name = tempfile.mkstemp(
-            prefix=f".{output.stem}-",
+            prefix=".gohmw-",
             suffix=".lnk",
             dir=output.parent,
         )
@@ -344,14 +382,23 @@ class LauncherService:
         if not powershell:
             raise LauncherError("未找到 Windows PowerShell，无法生成 .lnk 快捷方式。")
         script = (
-            "$shell = New-Object -ComObject WScript.Shell\r\n"
-            "$shortcut = $shell.CreateShortcut($env:GOHMM_SHORTCUT_OUTPUT)\r\n"
-            "$shortcut.TargetPath = $env:GOHMM_SHORTCUT_TARGET\r\n"
-            "$shortcut.Arguments = $env:GOHMM_SHORTCUT_ARGS\r\n"
-            "$shortcut.WorkingDirectory = $env:GOHMM_SHORTCUT_WORKDIR\r\n"
-            "$shortcut.IconLocation = $env:GOHMM_SHORTCUT_ICON\r\n"
-            "$shortcut.Description = 'GOH Mod Workbench preset launcher'\r\n"
-            "$shortcut.Save()\r\n"
+            _SHELL_LINK
+            + """
+public static class WorkbenchLink {
+    public static void Save(string file, string exe, string args, string cwd, string icon) {
+        var link = (IShellLinkW)new ShellLink();
+        link.SetPath(exe);
+        link.SetArguments(args);
+        link.SetWorkingDirectory(cwd);
+        link.SetIconLocation(icon, 0);
+        link.SetDescription("GOH Mod Workbench preset launcher");
+        ((IPersistFile)link).Save(file, true);
+    }
+}
+'@
+[WorkbenchLink]::Save($env:GOHMM_SHORTCUT_OUTPUT, $env:GOHMM_SHORTCUT_TARGET,
+    $env:GOHMM_SHORTCUT_ARGS, $env:GOHMM_SHORTCUT_WORKDIR, $env:GOHMM_SHORTCUT_ICON)
+"""
         )
         completed = run_external(
             [
@@ -364,6 +411,7 @@ class LauncherService:
                 "-Command",
                 script,
             ],
+            executable=powershell,
             stdin=subprocess.DEVNULL,
             capture_output=True,
             check=False,

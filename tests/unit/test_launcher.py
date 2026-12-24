@@ -12,6 +12,7 @@ import pytest
 
 from goh_mm.core.exceptions import ProcessRunningError
 from goh_mm.services.launcher_service import (
+    _SHELL_LINK,
     LauncherError,
     LauncherService,
     ShortcutConflictError,
@@ -196,7 +197,7 @@ def test_launch_arguments_reject_control_injection(tmp_path: Path) -> None:
 @pytest.mark.skipif(os.name != "nt", reason="Windows .lnk 验证仅在 Windows 运行")
 def test_shortcut_creates_tmp_lnk_without_powershell_injection(tmp_path: Path) -> None:
     """特殊预设名通过环境变量传值，实际 LNK 参数仍保持单参数边界。"""
-    workbench = tmp_path / "Workbench App.exe"
+    workbench = tmp_path / "工具 Workbench App.exe"
     workbench.write_bytes(b"fixture")
     output = tmp_path / "快捷方式 & $literal'.lnk"
     preset = '中文征服 预设 "quoted" & $env:SECRET \' ; Write-Host injected'
@@ -279,12 +280,26 @@ def _read_shortcut(path: Path) -> tuple[str, str, str]:
     """通过固定 PowerShell 脚本只读回显 tmp_path 中测试 LNK 的三个字段。"""
     powershell = shutil_which_powershell()
     script = (
-        "[Console]::OutputEncoding = [Text.UTF8Encoding]::new()\r\n"
-        "$shell = New-Object -ComObject WScript.Shell\r\n"
-        "$shortcut = $shell.CreateShortcut($env:GOHMM_VERIFY_LNK)\r\n"
-        "Write-Output ('TARGET=' + $shortcut.TargetPath)\r\n"
-        "Write-Output ('ARGS=' + $shortcut.Arguments)\r\n"
-        "Write-Output ('ICON=' + $shortcut.IconLocation)\r\n"
+        _SHELL_LINK
+        + """
+public static class LinkReader {
+    public static void Read(string file) {
+        var link = (IShellLinkW)new ShellLink();
+        ((IPersistFile)link).Load(file, 0);
+        var buffer = new StringBuilder(32768);
+        link.GetPath(buffer, buffer.Capacity, IntPtr.Zero, 0);
+        Console.WriteLine("TARGET=" + buffer);
+        link.GetArguments(buffer, buffer.Capacity);
+        Console.WriteLine("ARGS=" + buffer);
+        int index;
+        link.GetIconLocation(buffer, buffer.Capacity, out index);
+        Console.WriteLine("ICON=" + buffer);
+    }
+}
+'@
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new()
+[LinkReader]::Read($env:GOHMM_VERIFY_LNK)
+"""
     )
     environment = dict(os.environ)
     environment["GOHMM_VERIFY_LNK"] = str(path)
@@ -297,6 +312,7 @@ def _read_shortcut(path: Path) -> tuple[str, str, str]:
             "-Command",
             script,
         ],
+        executable=powershell,
         check=True,
         capture_output=True,
         env=environment,
