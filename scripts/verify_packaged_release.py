@@ -15,6 +15,7 @@ from pathlib import Path
 
 from goh_mm.core.app_paths import AppPaths
 from goh_mm.core.models import AppConfig, ConfigPaths, ModRef, ModSource, PresetRecord
+from goh_mm.core.stdio import configure_standard_streams
 from goh_mm.services.config_service import ConfigService
 
 
@@ -26,6 +27,7 @@ def _digest(path: Path) -> str:
 
 def main() -> int:
     """复制整个 onedir，不依赖本机 Python 去代替冻结入口。"""
+    configure_standard_streams()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bundle", type=Path, required=True)
     parser.add_argument("--sandbox", type=Path, required=True)
