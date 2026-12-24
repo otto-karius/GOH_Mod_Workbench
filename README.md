@@ -1,6 +1,10 @@
 # GOH Mod Workbench
 
-GOH Mod Workbench 是《战争号令：地狱之门》（*Call to Arms - Gates of Hell*）的 Windows 模组加载顺序、预设、VFS 冲突、存档、诊断与开发工作台。
+**简体中文** | [English](README.en.md)
+
+**GOH Mod Workbench** 是《战争号令：地狱之门》（*Call to Arms - Gates of Hell: Ostfront*）的 Windows 一站式**模组管理器**、加载顺序编辑器、预设管理、VFS 冲突排查、存档反查、崩溃诊断与开发工作台。
+
+> **English summary:** All-in-one **Mod Manager** and **Mod Workbench** for ***Call to Arms - Gates of Hell: Ostfront*** on Windows 10/11 x64 — featuring load order sorting, presets & share codes, Last Mounted Wins + `{delete}` VFS conflict detection with 3-way diff, `.sav` mod token checking, `game.log` / minidump crash diagnostics, and an optional developer workbench. See [README.en.md](README.en.md) for the full English guide.
 
 - 目标平台：Windows 10/11 x64（v2.0.3）。
 - 发布形式：PyInstaller `onedir` 便携包与 Inno Setup 安装程序包（`Setup.exe`）。
