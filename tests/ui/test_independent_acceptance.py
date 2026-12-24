@@ -202,8 +202,21 @@ def test_real_snapshot_ui_shows_notes_and_both_complete_orders_without_writing(r
     assert not case.errors
 
 
-def test_real_large_diff_ui_labels_coarse_regions_and_keeps_full_text(review_case, qtbot):
-    """预算降级必须真实告知用户；完整文本不能因避免卡顿被截去。"""
+def test_real_large_diff_ui_labels_coarse_regions_and_keeps_full_text(
+    review_case, qtbot, monkeypatch
+):
+    """Exercise the actual bounded fallback with no native module available."""
+    import sys
+
+    monkeypatch.setitem(sys.modules, "goh_mm_native", None)
+    _large_diff(review_case, qtbot, coarse=True)
+
+
+def test_native_diff_preserves_full_text_and_no_warning(review_case, qtbot):
+    _large_diff(review_case, qtbot, coarse=False)
+
+
+def _large_diff(review_case, qtbot, *, coarse):
     case = review_case
     for ref in (case.base, case.addon):
         text = "{review\n" + f'{{item "{ref.mod_id}"}}\n' * 1200 + "}\n"
@@ -220,15 +233,22 @@ def test_real_large_diff_ui_labels_coarse_regions_and_keeps_full_text(review_cas
     case.widgets.append(dialog)
     qtbot.addWidget(dialog)
     dialog.show()
-    qtbot.waitUntil(lambda: dialog.coarse_notice.isVisible(), timeout=4000)
+    qtbot.waitUntil(
+        lambda: dialog.winner_loser_view.left.toPlainText().count('{item "addon"}') == 1200,
+        timeout=4000,
+    )
+    assert dialog.coarse_notice.isVisible() == coarse
     assert case.context.translator.has_key("ui.c.diff.coarse_notice")
-    assert "整块" in dialog.coarse_notice.text()
+    if coarse:
+        assert "整块" in dialog.coarse_notice.text()
     left = dialog.winner_loser_view.left.toPlainText()
     right = dialog.winner_loser_view.right.toPlainText()
     assert left.count('{item "addon"}') == 1200
     assert right.count('{item "super_menu"}') == 1200
     case.context.set_language("en_US")
-    assert "block" in dialog.coarse_notice.text().casefold()
+    if coarse:
+        assert "block" in dialog.coarse_notice.text().casefold()
+    assert dialog.coarse_notice.isVisible() == coarse
     assert dialog.winner_loser_view.left.toPlainText() == left
     assert dialog.winner_loser_view.right.toPlainText() == right
     assert not case.errors
@@ -486,3 +506,165 @@ def test_settings_path_status_checks_never_probe_directories_on_the_gui_thread(
         timeout=2000,
     )
     assert not any(on_gui for _, on_gui in probes), probes
+
+
+def test_patch_preview_is_memory_only(review_case, qtbot):
+    from goh_mm.ui.dialogs.patch_dialog import PatchDialog
+
+    case = review_case
+    case.facade.set_draft_refs([case.base, case.addon])
+    case.facade.analyze_conflicts()
+    case.context.sync_state()
+    before = case.environment.options_path.read_bytes()
+    dialog = PatchDialog(case.context)
+    qtbot.addWidget(dialog)
+    assert not dialog.install.isEnabled()
+    assert dialog.source.count() >= 1
+    assert not (case.environment.game_root / "mods" / "zz_workbench_patch").exists()
+    assert before == case.environment.options_path.read_bytes()
+
+
+def test_save_jpeg_and_drift_ui(review_case, qtbot, tmp_path):
+    from PySide6.QtGui import QImage
+
+    from goh_mm.core.models import WorkshopChange, WorkshopMeta
+    from goh_mm.ui.pages.mods_page import ModsPage
+
+    case = review_case
+    window = case.window(unsaved_choice=lambda: "discard")
+    page = _find(window, SavesPage, "SavesPage")
+    report = case.facade.scan_saves().reports[0]
+    path = tmp_path / "sample.sav"
+    jpg = tmp_path / "preview.jpg"
+    image = QImage(320, 180, QImage.Format.Format_RGB32)
+    image.fill(0xFF3388AA)
+    assert image.save(str(jpg))
+    with zipfile.ZipFile(path, "w") as z:
+        z.writestr("screenshot.jpg", jpg.read_bytes())
+    raw = path.read_bytes()
+    stamp = path.stat().st_mtime_ns
+    updated = replace(
+        report, save_path=path, timestamp=100, required_tokens=("mod_123:0", "dlc1:0")
+    )
+    catalog = replace(
+        case.facade.state.catalogue,
+        workshop_items=(WorkshopMeta("123", time_updated=300),),
+        dlc=(("1911520", False),),
+        workshop_changes=(
+            WorkshopChange("123", "saved", "100", "200", "300", 100, 300, True, True),
+        ),
+    )
+    state = replace(case.facade.state, catalogue=catalog)
+    page.set_state(state)
+    page._render_save_details(updated)
+    assert not page.thumbnail.pixmap().isNull()
+    assert page.thumbnail.pixmap().width() <= 228
+    assert "1911520" in page.save_evidence.text()
+    assert "200" in page.save_evidence.text()
+    mods = window.findChild(ModsPage)
+    mods.set_state(state)
+    assert "100" in mods.drift.text()
+    assert "200" in mods.drift.text()
+    assert path.read_bytes() == raw
+    assert path.stat().st_mtime_ns == stamp
+
+
+def test_developer_page_toggle_keeps_draft(review_case):
+    case = review_case
+    window = case.window(unsaved_choice=lambda: "discard")
+    case.facade.set_draft_refs([case.base, case.addon])
+    state = case.facade.state
+    assert window.nav.count() == 4
+    window.set_state(
+        replace(
+            state,
+            config=replace(state.config, ui=replace(state.config.ui, show_developer_tools=True)),
+        )
+    )
+    assert window.nav.count() == 5
+    window.nav.setCurrentRow(4)
+    assert window.stack.currentIndex() == 4
+    window.set_state(state)
+    assert window.nav.count() == 4
+    assert window.stack.currentIndex() == 0
+    assert case.facade.state.active.draft_refs == (case.base, case.addon)
+
+
+def test_running_game_is_advisory(review_case, qtbot):
+    case = review_case
+    case.facade.guard.monitor_game = True
+    window = case.window(unsaved_choice=lambda: "discard")
+    case.facade.set_draft_refs([case.base, case.addon])
+    case.context.sync_state()
+    case.processes.append((123, "call_to_arms.exe"))
+    case.context.poll_process_now()
+    qtbot.waitUntil(lambda: case.facade.state.process_status.running)
+    assert "仅监测" in window.write_lock_banner.text()
+    qtbot.waitUntil(lambda: _find(window, QPushButton, "applyButton").isEnabled())
+    case.facade.apply_active()
+    assert b"addon" in case.environment.options_path.read_bytes()
+    assert not case.launches
+
+
+def test_cleanup_actions_and_guides(review_case, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from goh_mm.ui.file_actions import cleanup, tutorial
+
+    case = review_case
+    window = case.window(unsaved_choice=lambda: "discard")
+    messages = []
+    monkeypatch.setattr(QMessageBox, "information", lambda _, title, text: messages.append(text))
+    for topic in ("dev", "patch"):
+        tutorial(window, case.context, topic)
+    assert "mod.info" in messages[0]
+    assert "zz_workbench_patch" in messages[1]
+    profile = case.environment.options_path.parent
+    save = profile / "save/selected.sav"
+    save.parent.mkdir(exist_ok=True)
+    save.write_bytes(b"fixture")
+    done = []
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.No)
+    cleanup(window, case.context, lambda: done.append(1), save)
+    assert save.exists()
+    monkeypatch.setattr(QMessageBox, "exec", lambda _: QMessageBox.StandardButton.Yes)
+    cleanup(window, case.context, lambda: done.append(1), save)
+    qtbot.waitUntil(lambda: len(done) == 1)
+    assert not save.exists()
+    assert "recovery" in messages[-1]
+    case.environment.game_log.write_bytes(b"log")
+    cleanup(window, case.context, lambda: done.append(1))
+    qtbot.waitUntil(lambda: len(done) == 2)
+    assert not case.environment.game_log.exists()
+    assert not case.errors
+
+
+def test_cleanup_interruption_details(review_case, qtbot, monkeypatch):
+    from PySide6.QtWidgets import QMessageBox
+
+    from goh_mm.ui import file_actions
+
+    case = review_case
+    window = case.window(unsaved_choice=lambda: "discard")
+    case.environment.game_log.write_bytes(b"log")
+    messages = []
+
+    def interrupt(request, root, storage, guard):
+        try:
+            raise PermissionError("interrupted")
+        except PermissionError as e:
+            raise file_actions.CleanupInterrupted(request, storage, 0, e) from e
+
+    def confirm(box):
+        messages.append((box.text(), box.detailedText()))
+        return QMessageBox.StandardButton.Yes
+
+    monkeypatch.setattr(file_actions, "recoverable_remove", interrupt)
+    monkeypatch.setattr(QMessageBox, "exec", confirm)
+    done = []
+    file_actions.cleanup(window, case.context, lambda: done.append(1))
+    qtbot.waitUntil(lambda: bool(done))
+    assert "interrupted" in messages[-1][0]
+    assert "recovery" in messages[-1][0]
+    assert "game.log" in messages[-1][1]
+    assert case.environment.game_log.read_bytes() == b"log"

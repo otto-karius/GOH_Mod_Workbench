@@ -533,15 +533,15 @@ def test_page_construction_does_not_scan_and_builds_three_column_workspace(
 
 
 def test_required_active_order_and_topological_sort_copy_are_exact() -> None:
-    """激活区与拓扑排序使用 v1.2.0 指定的精确中英文文案。"""
+    """激活区与拓扑排序使用 v1.6.0 的实际中英文文案。"""
     fragment = json.loads(
         (Path(__file__).resolve().parents[2] / "docs" / "phase3-i18n-b.json").read_text(
             encoding="utf-8"
         )
     )
 
-    assert fragment["zh_CN"]["ui.b.mods.active_title"] == "出战加载顺序"
-    assert fragment["en_US"]["ui.b.mods.active_title"] == "Active Loadout"
+    assert fragment["zh_CN"]["ui.b.mods.active_title"] == "激活加载顺序"
+    assert fragment["en_US"]["ui.b.mods.active_title"] == "Active Load Order"
     assert fragment["zh_CN"]["ui.b.mods.sort_draft"] == "拓扑排序"
     assert fragment["en_US"]["ui.b.mods.sort_draft"] == "Topological sort"
 
@@ -929,7 +929,7 @@ def test_language_switch_preserves_filter_and_selection_without_rescan(
 
     assert page.search_bar.text() == "tag:conquest"
     assert page.catalogue_view.selected_ref() == first.ref
-    assert page.catalogue_title.text() == "Mod Library"
+    assert page.catalogue_title.text() == "Mods"
     assert context.state.revision == old_revision
     assert facade.scan_calls == 0
 

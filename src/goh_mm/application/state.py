@@ -15,12 +15,15 @@ from goh_mm.core.models import (
     ModRecord,
     ModRef,
     OverlapPair,
+    PoConflict,
     PresetRecord,
     ProcessStatus,
     ProfileInfo,
     SaveModReport,
     VfsConflict,
     VfsDeleteConflict,
+    WorkshopChange,
+    WorkshopMeta,
 )
 
 CatalogueStatus = Literal["not_loaded", "ready", "failed"]
@@ -54,6 +57,9 @@ class CatalogueState:
     scanned_at: int | None
     revision: int
     build_id: str | None = None
+    workshop_items: tuple[WorkshopMeta, ...] = ()
+    workshop_changes: tuple[WorkshopChange, ...] = ()
+    dlc: tuple[tuple[str, bool], ...] = ()
 
     @classmethod
     def empty(cls) -> CatalogueState:
@@ -191,6 +197,8 @@ class ConflictState:
     error: str | None = None
     delete_conflicts: tuple[VfsDeleteConflict, ...] = ()
     overlap_pairs: tuple[OverlapPair, ...] = ()
+    po_conflicts: tuple[PoConflict, ...] = ()
+    po_issues: tuple[str, ...] = ()
 
     @classmethod
     def empty(cls) -> ConflictState:

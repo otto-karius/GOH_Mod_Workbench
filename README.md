@@ -2,17 +2,17 @@
 
 GOH Mod Workbench 是《战争号令：地狱之门》（*Call to Arms - Gates of Hell*）的 Windows 模组加载顺序、预设、VFS 冲突、存档、诊断与开发工作台。
 
-- 目标平台：Windows 10/11 x64（v1.6.0）。
+- 目标平台：Windows 10/11 x64（v2.0.3）。
 - 发布形式：PyInstaller `onedir` 便携包与 Inno Setup 安装程序包（`Setup.exe`）。
 - 界面：默认简体中文，支持 English 运行时热切换；提供 Tactical Dark、Clean Light 和跟随系统主题；支持设置页检查 GitHub Releases 更新。
 - 核心能力：多顶层块 `{delete}` Mod 解析与异常目录告警、Last Mounted Wins + `{delete}` 抹除冲突解读、分层异步 Mod 静态检查、`.sav` 存档反查、日志真实挂载对比与崩溃诊断。
 - 启动原则：程序初始化、扫描、导入预检、索引、诊断和测试都不会自动启动游戏。游戏只会在用户明确点击启动按钮、执行 `launch` CLI 或打开自己创建的快捷方式时启动。
 
-完整的实施、独立验收证据与适用边界见**源码项目**的 [实施与验收记录](docs/implementation-status.md) 和 `docs/final-acceptance.md`；这些记录仅随源码项目提供，发布目录不包含 `docs/`。具体阶段状态与最终结论请以源码项目记录为准。
+[下载最新版本](https://github.com/otto-karius/GOH_Mod_Workbench/releases/latest) · [v2.0.3 更新与迁移说明](docs/releases/v2.0.3.md)
 
 ## 品牌署名
 
-界面品牌署名为 **by Otto Karius**。应用图标基于用户提供的 `RK_1957.jpg`，仅进行确定性的等比缩放、透明方形留边和多尺寸格式适配；原始 JPG 完整保留在 `assets/branding/otto_karius_1957.jpg`，不裁切主体、不重绘、不改写原始文件。
+界面品牌署名为 **by Otto Karius**。应用图标基于用户提供的 `goh_workbench.png`，仅进行确定性的等比缩放、透明方形留边和多尺寸格式适配；原始 PNG 完整保留在 `assets/branding/goh_workbench.png`，不裁切主体、不重绘、不改写原始文件。
 
 ## 安装与启动
 
@@ -116,15 +116,19 @@ C:\Users\<用户名>\Apps\GOH_Mod_Workbench\
 6. 写入前程序创建快照并检查游戏/编辑器进程；成功后可用冲突、存档和诊断页继续只读检查。
 7. 只有需要游玩时，才由用户明确点击“启动”或执行 `launch` CLI/快捷方式。
 
-## 五个页面
+## 默认四页，开发者模式开启第五页
+
+默认显示模组、冲突、存档和诊断。开启开发者模式后可离线打包。选择 0 输出 PAK，正整数 N 输出带 .patch 的 N.pat。输入目录只放准备分发的内容，增量由作者选择。输出位于工作台数据目录 builds，重复目标拒绝覆盖。
+
+冲突页支持托管补丁 zz_workbench_patch。未解决冲突禁止提交，工作台只管理有有效归属记录和补丁标记的目录。
 
 | 页面 | 主要用途 | 安全边界 |
 | --- | --- | --- |
 | 模组 | 浏览本地/Workshop 模组，搜索和筛选，编辑激活草稿，依赖检查，预设管理，应用到游戏。 | 增删、调序、拓扑排序和套用预设主要修改草稿；“应用到游戏”才写 `options.set`。 |
 | 冲突 | 构建并查询 VFS 索引，按文件或按模组查看 Winner/Loser、覆盖原版、严重度和三方 Diff。 | `.pak`、`.pat`、散文件只读；调序反转只改草稿。 |
 | 存档 | 读取当前 Profile 的 `campaign/*.sav`、`save/*.sav`，反查存档绑定 Mod；查看和恢复 `options.set` 快照。 | `.sav` 不会被自动改写；快照只针对 `options.set`，不是存档备份。 |
-| 诊断 | 汇总运行环境、`game.log`、minidump 候选线索和着色器缓存状态。 | 日志关键词只作为候选证据；清理缓存必须先完整备份、校验且游戏未运行。 |
-| 开发者工作台 | 源码到游戏 `mods/<id>` 的安全同步、Mod 静态体检、原版 VFS 检索/预览/导出。 | 默认隐藏，需开启开发者模式；同步、导入、清缓存等写操作受进程锁与明确确认保护。 |
+| 诊断 | 汇总运行环境、`game.log`、minidump 候选线索和着色器缓存状态。 | 日志关键词只作为候选证据；仅支持离线备份。 |
+| 开发者工作台 | 源码到游戏 `mods/<id>` 的安全同步、Mod 静态体检、原版 VFS 检索/预览/导出。 | 默认隐藏，需开启开发者模式；同步、导入、备份缓存等写操作受进程锁与明确确认保护。 |
 
 ### 模组页
 
@@ -153,7 +157,7 @@ C:\Users\<用户名>\Apps\GOH_Mod_Workbench\
 - 按 Critical、Warning、Noise 分组展示 `game.log` 和最近崩溃日志的规则命中。
 - 可疑 Mod、存档和冲突关联通过当前 VFS/Profile 信息提供候选导航。
 - 可打开日志目录、刷新诊断并导出已脱敏用户名的 JSON 报告。
-- “备份并清理 shader_cache”会完整备份、校验并保留空缓存根目录；游戏或编辑器运行时拒绝执行。
+- 离线备份 shader_cache 会校验副本，原缓存保持不变。游戏或编辑器运行时拒绝执行。
 
 ### 开发者工作台
 
@@ -187,19 +191,19 @@ Profile 切换或关闭窗口时遇到未保存草稿，Save / Discard / Cancel 
 
 ### 快照
 
+恢复仅替换 Mod 加载顺序，其余配置逐字节保留。完整快照可离线导出。
+
 - 每次应用、恢复和需要保护的写入会保留 `options.set` 快照。
 - 每个 Profile 的快照上限可在设置页调整。
 - 快照保存的是 `options.set` 内容，不包含 `campaign/*.sav`、`save/*.sav`、Mod 文件或着色器缓存。
 
-### 进程锁
+### 游戏运行状态与文件管理
 
-程序会检测 `call_to_arms.exe` 和 `call_to_arms_ed.exe`。任一运行时会锁定：
+游戏运行时只显示 PID 和风险提示，允许写入。游戏退出可能覆盖配置，建议退出后再应用。编辑器运行中仍阻止写入，避免重复启动。
 
-- 应用到游戏；
-- 快照恢复；
-- 模组导入/覆盖；
-- 开发者目录同步；
-- 着色器缓存清理。
+诊断页可清理 log 顶层的 .log 和 minidumps 下的 .crash.mdmp.log，不删除转储文件。存档页可删除当前档案中选中的单个 .sav。两项均需确认，先在工作台数据目录 recovery 下复制并校验。恢复时请退出游戏，按备份内的相对路径将文件复制回原目录，避免覆盖新进度。Steam 云同步可能重新下载或同步删除。
+
+开发者页和冲突页提供使用教程。
 
 仍可继续编辑草稿、保存预设、导出分享码和进行只读检查。进程轮询约每 2 秒在后台执行，不阻塞界面；进程锁不能被设置项绕过。
 
@@ -233,7 +237,7 @@ RAR 后端缺失时，程序会给出中文指引。可以安装 7-Zip/UnRAR，�
 - 自动寻找 `mod.info` 时只接受源根目录或单一包裹层；发现多个 `Mods` 候选时不会私自选择。
 - 目标名必须是安全的单层 GEM2/Win32 basename。中文、空格、连字符、保留设备名、尾随点/空格、路径分隔符等不会静默改名。
 - 需要清洗时，预览会提供合法建议并明确标记“尚未采用”；用户必须把建议作为合法目标名再次提交。
-- 目标已存在时必须由用户明确确认覆盖。旧目标先完整备份并验证；失败会恢复，绝不触碰其他 Mod。
+- 目标已存在时必须核验工作台归属记录及内容，再由用户明确确认覆盖。旧目标先完整备份并验证；失败会恢复，绝不触碰其他 Mod。
 - 最终提交前会再次检查游戏进程、目标状态和 SHA-256；预览后若目标被外部修改，程序拒绝覆盖。
 
 ### 统一防线
@@ -350,11 +354,11 @@ VFS 索引会实际读取当前游戏中的原版包、DLC 包、本地 Mod 和 
 
 - 源码和目标不能相同，也不能互为祖先目录。
 - 目标不能是根目录、越界路径、junction/reparse point 或非法 basename。
-- 扫描和同步使用同一套排除模式。
-- 扫描差异按完整相对路径、大小和 SHA-256 计算新增/修改/删除。
+- 选择独立源码目录，包含 mod.info。同步会替换整个托管目录。
+- 预览列出源文件 SHA-256 和相对路径。
 - 同步前完整备份旧目标；只替换本目标，绝不删除 `mods/` 下其他 Mod。
 - 暂存复制完成后再次核验源码；提交前再次检查游戏进程和目标 SHA，防止外部并发修改。
-- 提交后重新读取真实源码和目标并做全量 SHA Diff；只有 `diff = 0` 才显示成功。
+- 提交后核对目标与暂存时的完整清单，只有 `diff = 0` 才显示成功。
 
 ### 静态体检
 
@@ -441,25 +445,26 @@ GOH_Mod_Workbench.exe --cli <命令与参数>
 | `goh-mm audit-conflicts` | `[--profile PROFILE] [--severity {critical,high,medium,low}] [--json]` | 建立/刷新只读 VFS 索引并输出 Last Mounted Wins 冲突审计。 |
 | `goh-mm diagnose-log` | `[--json]` | 扫描日志、崩溃和缓存环境并输出诊断。 |
 | `goh-mm snapshots list` | `[--profile PROFILE]` | 列出 `options.set` 快照 ID、时间、模组数和原因。 |
+| `goh-mm snapshots export` | `[--profile PROFILE] snapshot_id` | 离线导出完整快照。 |
 | `goh-mm snapshots restore` | `[--profile PROFILE] snapshot_id` | 安全恢复指定快照；遵守进程锁并创建保护备份。 |
 
 `--args` 接收一个 Windows 参数字符串，由严格 Windows 参数解析器转为列表，不拼接 shell 命令。示例：
 
 ```powershell
-uv run goh-mm status
-uv run goh-mm status --profile offline --json
-uv run goh-mm preset list
-uv run goh-mm preset apply "征服主力套" --profile offline
-uv run goh-mm audit-conflicts --severity critical --json
-uv run goh-mm diagnose-log --json
-uv run goh-mm snapshots list --profile offline
-uv run goh-mm snapshots restore "snapshot-id-from-list" --profile offline
+uv run --no-sync goh-mm status
+uv run --no-sync goh-mm status --profile offline --json
+uv run --no-sync goh-mm preset list
+uv run --no-sync goh-mm preset apply "征服主力套" --profile offline
+uv run --no-sync goh-mm audit-conflicts --severity critical --json
+uv run --no-sync goh-mm diagnose-log --json
+uv run --no-sync goh-mm snapshots list --profile offline
+uv run --no-sync goh-mm snapshots restore "snapshot-id-from-list" --profile offline
 ```
 
 以下命令会显式启动游戏，请只在你确实需要游玩/测试时使用：
 
 ```powershell
-uv run goh-mm launch --preset "征服主力套" --mode steam --no-mods --safe --args "-windowed -novsync"
+uv run --no-sync goh-mm launch --preset "征服主力套" --mode steam --no-mods --safe --args "-windowed -novsync"
 GOH_Mod_Workbench.exe --cli launch --preset "征服主力套" --mode exe
 ```
 
@@ -470,25 +475,26 @@ CLI 退出码：`0` 表示请求完成；`2` 表示参数错误、路径/进程�
 ### 环境
 
 - Python `>=3.12`，实际包管理使用 `uv`。
-- 运行依赖包括 PySide6、psutil、vdf、py7zr、qtawesome。
+- 使用 Rust MSVC 工具链构建进程内只读扩展。运行依赖包括 PySide6-Essentials、psutil、vdf、py7zr、qtawesome。
 - 开发和验收依赖按 `pyproject.toml` 的 lint/test/build 分组安装。
 
 在项目根目录执行：
 
 ```powershell
 uv sync --all-groups
+uv run --no-sync maturin develop --release --features extension-module -m native/Cargo.toml
 ```
 
 源码启动 GUI：
 
 ```powershell
-uv run goh-mod-workbench
+uv run --no-sync goh-mod-workbench
 ```
 
 查看 CLI：
 
 ```powershell
-uv run goh-mm --help
+uv run --no-sync goh-mm --help
 ```
 
 ### 分层结构
@@ -508,10 +514,10 @@ GUI 与 CLI 共享 Facade，不在 UI 复制核心解析与排序算法。磁盘
 ### 测试
 
 ```powershell
-uv run pytest tests/unit
-uv run pytest tests/integration
+uv run --no-sync pytest tests/unit
+uv run --no-sync pytest tests/integration
 $env:QT_QPA_PLATFORM = "offscreen"
-uv run pytest tests/ui
+uv run --no-sync pytest tests/ui
 ```
 
 开发与测试约定：
@@ -537,7 +543,7 @@ uv run python scripts/run_quality_gates.py --phase 4 --coverage
 Phase 4 构建入口：
 
 ```powershell
-uv run python packaging/build_exe.py
+uv run --no-sync python packaging/build_exe.py --portable-zip --inno-setup
 ```
 
 目标产物：
@@ -560,7 +566,7 @@ dist/GOH_Mod_Workbench\
 - `GOH_Mod_Workbench.exe --cli status`；
 - 所有测试期间真实游戏/Workshop/options/saves/shader_cache 未经授权改动为 0 字节。
 
-本 README 不代替 Phase 4 构建、便携成品、全量哈希或最终发布验收证据；这些结果由发布负责人追加到 `docs/implementation-status.md` 或独立 Phase 4 证据。
+本地验收记录可能包含机器路径，请勿提交原始日志、个人配置或存档。
 
 ## 常见问题
 
@@ -568,7 +574,7 @@ dist/GOH_Mod_Workbench\
 | --- | --- |
 | 解压后双击 EXE 报缺少 DLL、Qt 插件或翻译 | 重新解压完整发布文件夹，保留根级 EXE/README/build-manifest 与完整 `_internal`；资源和 locale 位于 `_internal` 内，不存在需要查找的根级 `assets`/`locales`。 |
 | 应用数据目录不可写 | 将完整程序移到用户可写目录；便携模式使用同级 `portable.flag` 和可写 `data\`。程序不会改 ACL，也不建议手动修改 ACL 或强制管理员运行。 |
-| 无法应用、导入、恢复快照、同步或清缓存 | 游戏或编辑器正在运行。先完全退出 `call_to_arms.exe` / `call_to_arms_ed.exe`；草稿和预设仍可保存。 |
+| 无法应用、导入、恢复快照、同步或备份缓存 | 编辑器正在运行。先完全退出 `call_to_arms.exe` / `call_to_arms_ed.exe`；草稿和预设仍可保存。 |
 | 找不到游戏、Workshop 或 Profile | 在设置页核对游戏目录、Workshop 和 GoH 文档目录；确认 Steam AppID `400750` 与当前 Profile 的 `options.set`。 |
 | 模组导入后说找不到 `mod.info` | 保证 `mod.info` 在源根目录或唯一一层包裹目录内；不要把多个 Mod 混在同一级自动候选。 |
 | 目标名被拒绝或提示需要采用建议 | 采用预览中的合法建议名重新提交。程序不会替你静默改名，也不会接受中文、空格、连字符或 Win32 设备名。 |
@@ -584,11 +590,6 @@ dist/GOH_Mod_Workbench\
 | 诊断命中某个 Mod，但未复现 | 日志关联是候选证据，不自动等于根因；检查历史 Profile/加载顺序、GPU/驱动、缓存和原始日志上下文。 |
 | CLI 返回 2 | 参数、路径、进程锁或业务错误。先运行对应 `--help` 并读取中文错误信息。 |
 
-## 源码验收记录
+## 维护者文档
 
-以下记录仅随**源码项目**提供，发布目录不包含 `docs/`；相对链接只在源码 checkout 中可用，具体实施状态、验收证据与适用边界以源码项目记录为准。
-
-- [实施与独立验收记录](docs/implementation-status.md)
-- [Phase 2 最终门禁](docs/evidence/phase2-gates-20261127_010445_529230/summary.json)
-- [Phase 3 最终门禁](docs/evidence/phase3-gates-20261127_093245_718609/summary.json)
-- [Phase 3 验收摘要](docs/evidence/phase3-acceptance.json)
+[构建、验证与发布](docs/github-release.md)

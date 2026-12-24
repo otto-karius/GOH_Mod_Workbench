@@ -99,6 +99,19 @@ class ModRef:
 
 
 @dataclass(frozen=True, slots=True)
+class WorkshopChange:
+    workshop_id: str
+    baseline: str
+    previous_manifest: str
+    manifest: str
+    latest_manifest: str
+    previous_time: int
+    time_updated: int
+    changed: bool
+    pending: bool
+
+
+@dataclass(frozen=True, slots=True)
 class WorkshopMeta:
     """Steam ACF 中的工坊离线元数据。"""
 
@@ -109,11 +122,14 @@ class WorkshopMeta:
     manifest: str = ""
     latest_manifest: str = ""
     subscribed_by: int = 0
+    update_requested: bool = False
 
     @property
     def needs_update(self) -> bool:
         """安装清单与最新清单不同时标记为待更新。"""
-        return bool(self.latest_manifest and self.manifest != self.latest_manifest)
+        return self.update_requested or bool(
+            self.latest_manifest and self.manifest != self.latest_manifest
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +176,21 @@ class ModRecord:
     workshop_meta: WorkshopMeta | None = None
     file_id: str | None = None
     delete_paths: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class PoLocation:
+    ref: ModRef
+    path: str
+    line: int
+
+
+@dataclass(frozen=True, slots=True)
+class PoConflict:
+    locale: str
+    context: str
+    msgid: str
+    locations: tuple[PoLocation, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +509,10 @@ class ProcessStatus:
     process_name: str | None = None
     pid: int | None = None
 
+    @property
+    def blocks_writes(self) -> bool:
+        return self.running
+
 
 @dataclass(frozen=True, slots=True)
 class PresetRecord:
@@ -528,6 +563,7 @@ class UiSettings:
     background_image: Path | None = None
     background_opacity: int = 78
     background_blur: int = 4
+    show_developer_tools: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -545,7 +581,7 @@ class SafetySettings:
     """安全写入偏好。"""
 
     max_snapshots_per_profile: int = 30
-    block_write_while_running: bool = True
+    block_write_while_running: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -899,6 +935,9 @@ def app_config_from_dict(data: Mapping[str, Any]) -> AppConfig:
             ),
             window_geometry=cast(tuple[int, int, int, int] | None, geometry),
             splitter_sizes=splitter_sizes,
+            show_developer_tools=_boolean_value(
+                ui_raw.get("show_developer_tools", False), "ui.show_developer_tools"
+            ),
             onboarding_seen=_boolean_value(
                 ui_raw.get("onboarding_seen", False),
                 "ui.onboarding_seen",
@@ -924,7 +963,7 @@ def app_config_from_dict(data: Mapping[str, Any]) -> AppConfig:
         safety=SafetySettings(
             max_snapshots_per_profile=max_snapshots,
             block_write_while_running=_boolean_value(
-                safety_raw.get("block_write_while_running", True),
+                safety_raw.get("block_write_while_running", False),
                 "safety.block_write_while_running",
             ),
         ),

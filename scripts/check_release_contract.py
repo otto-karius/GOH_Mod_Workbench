@@ -143,6 +143,10 @@ def _validate_workflow(workflow: str) -> None:
         "setup-uv": "astral-sh/setup-uv@",
         "不持久化 checkout 凭据": "persist-credentials: false",
         "便携 ZIP 构建": "packaging/build_exe.py --portable-zip",
+        "Setup": "--inno-setup",
+        "Native": "maturin develop",
+        "Coverage": "scripts/check_coverage.py",
+        "Dual assets": "$zip $checksum $setup $setupHash",
         "构建后产物检查": "--verify-artifacts",
         "发布前查询 Release": "gh release view",
         "创建 Release": "gh release create",
@@ -310,6 +314,14 @@ def validate_artifacts(version: str) -> dict[str, object]:
     if not checksum_path.is_file():
         raise ContractError(f"缺少 SHA-256 文件：{checksum_path.relative_to(PROJECT_ROOT)}")
 
+    setup = DIST_ROOT / f"GOH_Mod_Workbench_v{version}_Setup.exe"
+    checksum = setup.with_suffix(".exe.sha256")
+    if (
+        not setup.is_file()
+        or not checksum.is_file()
+        or _read_text(checksum).strip() != f"{_sha256_file(setup)} *{setup.name}"
+    ):
+        raise ContractError("Installer or SHA-256 missing or invalid")
     actual_sha = _sha256_file(zip_path)
     checksum_fields = checksum_path.read_text(encoding="utf-8").strip().split(maxsplit=1)
     if len(checksum_fields) != 2:
@@ -344,6 +356,16 @@ def validate_artifacts(version: str) -> dict[str, object]:
                 raise ContractError("ZIP 包含绝对路径、反斜杠或路径逃逸成员。")
             if any(name.split("/", 1)[0] != bundle_root for name in names):
                 raise ContractError(f"ZIP 根目录必须统一为 {bundle_root}/。")
+            modules = [name for name in names if Path(name).match("goh_mm_native*.pyd")]
+            if (
+                len(modules) != 1
+                or archive.getinfo(modules[0]).file_size > 5000000
+                or any("webengine" in name.lower() for name in names)
+            ):
+                raise ContractError("Native extension or Qt footprint invalid")
+            native_bytes = archive.read(modules[0]).lower().replace(b"\x00", b"")
+            if re.search(rb"[a-z]:[\\/]+users[\\/]+", native_bytes):
+                raise ContractError("Native extension contains a Windows user profile path")
             missing_inside = sorted(required_inside - names)
             if missing_inside:
                 raise ContractError("ZIP 缺少必要文件：" + "、".join(missing_inside))
@@ -378,10 +400,40 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", help="待发布版本；可带 v 前缀")
     parser.add_argument("--verify-artifacts", action="store_true", help="校验 ZIP 与 SHA-256")
     parser.add_argument("--print-version", action="store_true", help="只输出规范化后的版本号")
+    parser.add_argument("--verify-docs", action="store_true")
+    parser.add_argument("--verify-i18n", action="store_true")
     args = parser.parse_args(argv)
     try:
         version = validate_versions(args.version)
         validate_repository_contract(version)
+        if args.verify_docs:
+            readme = _read_text(PROJECT_ROOT / "README.md")
+            window = _read_text(PROJECT_ROOT / "src/goh_mm/ui/main_window.py")
+            if (
+                f"v{version}" not in readme
+                or "默认四页，开发者模式开启第五页" not in readme
+                or 'PAGE_KEYS = ("mods", "conflicts", "saves", "diagnostics")' not in window
+                or "show_developer_tools" not in window
+            ):
+                raise ContractError("Navigation or version drift")
+        if args.verify_i18n:
+            from string import Formatter
+
+            def keys(lang: str):
+                data = json.loads(_read_text(PROJECT_ROOT / f"src/goh_mm/i18n/locales/{lang}.json"))
+                return {
+                    key: sorted(
+                        field for _, field, _, _ in Formatter().parse(value) if field is not None
+                    )
+                    for key, value in data.items()
+                }
+
+            zh, en = keys("zh_CN"), keys("en_US")
+            if zh != en:
+                raise ContractError(
+                    str([k for k in zh.keys() | en.keys() if zh.get(k) != en.get(k)])
+                )
+            print(f"i18n {len(zh)} keys, 0 differences")
         artifact = validate_artifacts(version) if args.verify_artifacts else None
     except ContractError as exc:
         print(f"发布契约检查失败：{exc}", file=sys.stderr)

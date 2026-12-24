@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
+import json
 import os
+import re
 import shutil
 import subprocess
 import tarfile
@@ -12,6 +15,7 @@ import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import IO, Literal
 
@@ -21,8 +25,8 @@ from py7zr import Py7zIO, WriterFactory
 from goh_mm.core.exceptions import ArchiveSecurityError, GohMMError
 from goh_mm.core.external_process import popen_external, run_external
 from goh_mm.core.fs_utils import (
+    atomic_write_json,
     decode_bytes_safely,
-    replace_directory_atomic,
     safe_extract_zip,
     safe_join,
 )
@@ -37,7 +41,6 @@ from goh_mm.services.archive_support import (
     directory_file_manifest,
     is_link_or_reparse,
     manifest_hash,
-    materialize_backup,
     new_staging_directory,
     normalized_member_path,
     open_safe_new_file,
@@ -51,6 +54,7 @@ from goh_mm.services.catalogue_service import (
 )
 from goh_mm.services.workbench_models import (
     ArchiveKind,
+    FileDigest,
     ImportFile,
     ImportPreview,
     ImportResult,
@@ -425,6 +429,248 @@ def _resolve_target_name(
     )
 
 
+class ManagedModTransactionPipeline:
+    """One same-volume commit path. A receipt outside the game binds each owned tree."""
+
+    _lock = threading.RLock()
+    PATCH = "zz_workbench_patch"
+    MARKER = ".workbench-patch.json"
+
+    def __init__(self, game: Path, mods: Path, backups: Path, guard: ProcessGuard) -> None:
+        self.game = game
+        self.mods = mods
+        self.backups = backups
+        self.guard = guard
+
+    def _check_roots(self) -> None:
+        assert_no_link_components(self.mods)
+        assert_no_link_components(self.backups)
+        if self.mods.resolve() != (
+            self.game / "mods"
+        ).resolve() or self.backups.resolve().is_relative_to(self.game.resolve()):
+            raise ImportValidationError("仅允许写入游戏 mods 下的托管目录，备份须位于游戏外。")
+
+    def stage(self) -> Path:
+        self._check_roots()
+        self.guard.ensure_stopped()
+        return new_staging_directory(self.mods, prefix=".gohmm-import-")
+
+    def _receipt(self, target: Path) -> Path:
+        key = hashlib.sha256(str(target.resolve()).casefold().encode()).hexdigest()
+        return self.backups / "ownership" / (key + ".json")
+
+    def _state(self, target: Path) -> dict[str, object]:
+        assert_no_link_components(target)
+        files = directory_file_manifest(target)
+        directories = sorted(
+            p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_dir()
+        )
+        stat = target.stat()
+        return {
+            "managed_by": "GOH_Mod_Workbench",
+            "directory": target.name,
+            "identity": [stat.st_dev, stat.st_ino],
+            "manifest": manifest_hash(files),
+            "directories": directories,
+        }
+
+    def _owned(self, target: Path) -> dict[str, object]:
+        receipt = self._receipt(target)
+        assert_no_link_components(receipt)
+        try:
+            owner = json.loads(receipt.read_bytes())
+        except (OSError, ValueError) as exc:
+            raise ImportConflictError("没有可信的工作台归属记录，拒绝覆盖。") from exc
+        actual = self._state(target)
+        if owner != actual:
+            raise ImportStaleTargetError("目标与安装时的归属或内容不一致，拒绝覆盖。")
+        return actual
+
+    def _verify_patch(self, folder: Path) -> None:
+        assert_no_link_components(folder / self.MARKER)
+        try:
+            marker = json.loads((folder / self.MARKER).read_bytes())
+            if (
+                not isinstance(marker, dict)
+                or marker.get("managed_by") != "GOH_Mod_Workbench"
+                or marker.get("patch_id") != self.PATCH
+                or type(marker.get("schema_version")) is not int
+                or marker["schema_version"] != 1
+            ):
+                raise ValueError("owner")
+            if not isinstance(marker["profile_id"], str) or not marker["profile_id"].strip():
+                raise ValueError("profile")
+            datetime.fromisoformat(marker["generated_at"])
+            if not re.fullmatch("[a-f0-9]{64}", marker["source_snapshot_sha256"]):
+                raise ValueError("source")
+            files = {
+                f.relative_path: f.sha256
+                for f in directory_file_manifest(folder)
+                if f.relative_path not in {self.MARKER, "mod.info"}
+            }
+            if (
+                not (folder / "mod.info").is_file()
+                or not isinstance(marker["entries"], list)
+                or not marker["entries"]
+            ):
+                raise ValueError("entries")
+            for item in marker["entries"]:
+                path = normalized_member_path(item["vfs_path"])
+                rel = path if path.startswith("localizations/") else "resource/" + path
+                if (
+                    not item["origin_kind"]
+                    or not isinstance(item["inputs"], list)
+                    or not item["inputs"]
+                    or files.pop(rel) != item["output_sha256"]
+                ):
+                    raise ValueError("entry")
+            if files:
+                raise ValueError("extra files")
+        except (OSError, KeyError, ValueError, TypeError, AttributeError) as exc:
+            raise ImportValidationError("托管补丁标记、归属或文件清单无效。") from exc
+
+    def install_patch(self, files: dict[str, bytes]) -> tuple[Path | None, list[str]]:
+        """Only stage validated in-memory output, hash against the approved bytes."""
+        validate_member_set(
+            ((k, False, len(v)) for k, v in files.items()),
+            max_total_bytes=_ARCHIVE_LIMIT_BYTES,
+            max_members=_ARCHIVE_LIMIT_MEMBERS,
+        )
+        expected = manifest_hash(
+            [
+                FileDigest(k, len(data), hashlib.sha256(data).hexdigest())
+                for k, data in files.items()
+            ]
+        )
+        stage = self.stage()
+        try:
+            payload = create_safe_directory(stage, "payload")
+            for name, data in files.items():
+                self.guard.ensure_stopped()
+                _, handle = open_safe_new_file(payload, name)
+                with handle:
+                    handle.write(data)
+            return self.commit(
+                payload, self.PATCH, overwrite=True, expected=expected, stage=stage, patch=True
+            )
+        finally:
+            if stage.exists():
+                shutil.rmtree(stage)
+
+    def remove_patch(self) -> Path:
+        """Retire a verified patch only after backing it up outside the game."""
+        with self._lock:
+            self._check_roots()
+            self.guard.ensure_stopped()
+            target = self.mods / self.PATCH
+            state = self._owned(target)
+            self._verify_patch(target)
+            backup = create_directory_backup(
+                target, self.backups, category="patches", label=self.PATCH
+            )
+            if self._owned(target) != state:
+                raise ImportStaleTargetError("备份期间补丁已改变。")
+            receipt = self._receipt(target)
+            quarantine = unique_quarantine_path(self.mods, self.PATCH)
+            self.guard.ensure_stopped()
+            target.rename(quarantine)
+            try:
+                self.guard.ensure_stopped()
+                if self._state(quarantine) | {"directory": self.PATCH} != state:
+                    raise ImportStaleTargetError("隔离补丁内容发生变化，已停止移除。")
+                self.guard.ensure_stopped()
+                receipt.unlink()
+            except Exception:
+                quarantine.rename(target)
+                raise
+            shutil.rmtree(quarantine)
+            return backup
+
+    def commit(
+        self,
+        payload: Path,
+        name: str,
+        *,
+        overwrite: bool,
+        expected: str,
+        stage: Path,
+        patch: bool = False,
+    ) -> tuple[Path | None, list[str]]:
+        with self._lock:
+            self._check_roots()
+            self.guard.ensure_stopped()
+            if (
+                not validate_local_mod_directory_name(name)[0]
+                or normalized_member_path(name) != name
+                or (name.casefold() == self.PATCH) != patch
+            ):
+                raise ImportValidationError("目标名非法或占用托管补丁保留名。")
+            assert_no_link_components(payload)
+            if (
+                stage.parent != self.mods
+                or payload.resolve() == stage.resolve()
+                or not stage.name.startswith(".gohmm-import-")
+                or not payload.resolve().is_relative_to(stage.resolve())
+                or not (payload / "mod.info").is_file()
+            ):
+                raise ImportValidationError("无效暂存目录。")
+            if (payload / self.MARKER).exists() and not patch:
+                raise ImportValidationError("普通导入不能携带托管补丁标记。")
+            target = self.mods / name
+            assert_no_link_components(target)
+            if target.exists() and not overwrite:
+                raise ImportConflictError("目标目录已存在。")
+            old = self._owned(target) if target.exists() else None
+            if patch:
+                for folder in [payload, target] if old else [payload]:
+                    self._verify_patch(folder)
+            backup = (
+                create_directory_backup(target, self.backups, category="imports", label=name)
+                if old
+                else None
+            )
+            incoming = self._state(payload)
+            if incoming["manifest"] != expected:
+                raise ImportStaleTargetError("暂存内容发生变化。")
+            incoming["directory"] = name
+            receipt = self._receipt(target)
+            assert_no_link_components(receipt)
+            quarantine = None
+            installed = False
+            warnings = []
+            try:
+                self.guard.ensure_stopped()
+                if old:
+                    if self._owned(target) != old:
+                        raise ImportStaleTargetError("备份期间归属发生变化。")
+                    quarantine = unique_quarantine_path(self.mods, name)
+                    target.rename(quarantine)
+                self.guard.ensure_stopped()
+                if target.exists():
+                    raise ImportStaleTargetError("出现外部目标，禁止替换。")
+                payload.rename(target)
+                installed = True
+                if self._state(target) != incoming:
+                    raise ImportStaleTargetError("安装后校验失败。")
+                self.guard.ensure_stopped()
+                atomic_write_json(receipt, incoming)
+            except Exception:
+                if installed and target.exists() and self._state(target) == incoming:
+                    target.rename(payload)
+                if quarantine and quarantine.exists() and not target.exists():
+                    quarantine.rename(target)
+                raise
+            if quarantine:
+                try:
+                    if self._state(quarantine) | {"directory": name} != old:
+                        warnings.append("隔离目录内容发生变化，已保留供人工检查。")
+                    else:
+                        shutil.rmtree(quarantine)
+                except OSError as exc:
+                    warnings.append(f"旧目录清理失败：{exc}")
+            return backup, warnings
+
+
 class ModImportService:
     """所有导入先隔离校验，再在进程锁与可验证备份下提交。"""
 
@@ -450,7 +696,9 @@ class ModImportService:
         self.max_total_bytes = max_total_bytes
         self.max_members = max_members
         self._rar_backend_override = Path(rar_backend) if rar_backend is not None else None
-        self._commit_lock = threading.RLock()
+        self.pipeline = ManagedModTransactionPipeline(
+            self.game_root, self.local_mods_root, self.backup_root, self.guard
+        )
 
     def inspect_source(
         self,
@@ -495,9 +743,8 @@ class ModImportService:
             source_path.resolve()
         ):
             raise ImportValidationError("备份根不能位于只读导入源目录内。")
-        staging_root = new_staging_directory(mods_dir, prefix=".gohmm-import-")
+        staging_root = self.pipeline.stage()
         payload_root = staging_root / "payload"
-        cleanup_warnings: list[str] = []
         try:
             payload_root.mkdir()
             try:
@@ -540,83 +787,13 @@ class ModImportService:
             ):
                 raise ImportValidationError("导入源与目标不能相同，也不能互为祖先目录。")
 
-            with self._commit_lock:
-                self.guard.ensure_stopped()
-                baseline_state = self._target_state(target)
-                if self._target_exists(target) and not overwrite:
-                    raise ImportConflictError(
-                        f"目标目录已存在：{target}。如确认覆盖，必须显式设置 overwrite=True。"
-                    )
-                if self._target_exists(target) and not target.is_dir():
-                    raise ArchiveSecurityError(f"导入目标不是普通目录：{target}")
-
-                backup_path = (
-                    create_directory_backup(
-                        target,
-                        self.backup_root,
-                        category="imports",
-                        label=preview.target_name,
-                    )
-                    if self._target_exists(target)
-                    else None
-                )
-                self.guard.ensure_stopped()
-                if self._target_state(target) != baseline_state:
-                    raise ImportStaleTargetError(
-                        "备份期间导入目标发生变化，已拒绝提交并保留原目标。"
-                    )
-
-                quarantine: Path | None = None
-                moved_old = False
-                installed_new = False
-                try:
-                    if self._target_exists(target):
-                        quarantine = unique_quarantine_path(mods_dir, preview.target_name)
-                        replace_directory_atomic(target, quarantine)
-                        moved_old = True
-                    self.guard.ensure_stopped()
-                    if self._target_exists(target):
-                        raise ImportStaleTargetError(
-                            "旧目标隔离后出现新的外部目标，已拒绝覆盖并保留隔离副本。"
-                        )
-                    replace_directory_atomic(mod_root, target)
-                    installed_new = True
-                    installed_manifest = directory_file_manifest(target)
-                    if manifest_hash(installed_manifest) != manifest_hash(expected_manifest):
-                        raise ImportStaleTargetError("提交后的目标 SHA-256 清单与暂存不一致。")
-                except Exception:
-                    can_restore = True
-                    if installed_new and self._target_exists(target):
-                        try:
-                            current_hash = manifest_hash(directory_file_manifest(target))
-                        except Exception:
-                            current_hash = ""
-                        can_restore = current_hash == manifest_hash(expected_manifest)
-                        if can_restore:
-                            shutil.rmtree(target, ignore_errors=True)
-                    if (
-                        can_restore
-                        and moved_old
-                        and quarantine is not None
-                        and quarantine.exists()
-                        and not self._target_exists(target)
-                    ):
-                        replace_directory_atomic(quarantine, target)
-                    elif (
-                        can_restore and backup_path is not None and not self._target_exists(target)
-                    ):
-                        recovery = staging_root / "recovery"
-                        if recovery.exists():
-                            shutil.rmtree(recovery, ignore_errors=True)
-                        materialize_backup(backup_path, recovery)
-                        replace_directory_atomic(recovery, target)
-                    raise
-
-                if quarantine is not None and quarantine.exists():
-                    try:
-                        shutil.rmtree(quarantine)
-                    except OSError as exc:
-                        cleanup_warnings.append(f"旧目标隔离目录清理失败：{quarantine}（{exc}）")
+            backup_path, cleanup_warnings = self.pipeline.commit(
+                mod_root,
+                preview.target_name,
+                overwrite=overwrite,
+                expected=manifest_hash(expected_manifest),
+                stage=staging_root,
+            )
             return ImportResult(
                 source=source_path,
                 preview=preview,
@@ -699,7 +876,7 @@ class ModImportService:
         target_path = self.local_mods_root / resolution.target_name
         target_exists = target_path.exists() or target_path.is_symlink()
         if target_exists:
-            warnings.append("目标目录已存在；安装时必须显式允许覆盖。")
+            warnings.append("只能更新由工作台创建且内容未被外部修改的目录。")
         records = directory_file_manifest(mod_root)
         files = tuple(
             ImportFile(
@@ -760,16 +937,6 @@ class ModImportService:
         raise ImportValidationError(
             f"发现多个可能的 Mod 根（{rendered}），请只导入一个 Mod 或先清理包裹层。"
         )
-
-    def _target_exists(self, target: Path) -> bool:
-        return target.exists() or target.is_symlink()
-
-    def _target_state(self, target: Path) -> tuple[str, str]:
-        if not self._target_exists(target):
-            return "missing", ""
-        if is_link_or_reparse(target) or not target.is_dir():
-            raise ArchiveSecurityError(f"导入目标必须是普通目录：{target}")
-        return "directory", manifest_hash(directory_file_manifest(target))
 
     def _stage_payload(
         self,

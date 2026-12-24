@@ -1,10 +1,10 @@
-; GOH Mod Workbench v1.6.0 Inno Setup 安装脚本
+; GOH Mod Workbench v2.0.3 Inno Setup 安装脚本
 ; 严格基于 PyInstaller 产物 ..\dist\GOH_Mod_Workbench 构建标准安装程序，自动排除 portable.flag 与 data 目录
 
 [Setup]
 AppId={{B4E73E3C-9A2F-4F4A-8D1A-5B8E716D9A02}}
 AppName=GOH Mod Workbench
-AppVersion=1.6.0
+AppVersion=2.0.3
 AppPublisher=Otto Karius
 AppPublisherURL=https://github.com/otto-karius/GOH_Mod_Workbench
 DefaultDirName={autopf}\GOH Mod Workbench
@@ -14,7 +14,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 SetupIconFile=..\assets\icons\app.ico
 UninstallDisplayIcon={app}\GOH_Mod_Workbench.exe
 OutputDir=..\dist
-OutputBaseFilename=GOH_Mod_Workbench_v1.6.0_Setup
+OutputBaseFilename=GOH_Mod_Workbench_v2.0.3_Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

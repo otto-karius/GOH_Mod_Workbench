@@ -236,6 +236,9 @@ class _FakeFacade:
     def preview_snapshot(self, *args: Any, **kwargs: Any) -> Any:
         return self._call("preview_snapshot", *args, **kwargs)
 
+    def export_snapshot(self, *args: Any, **kwargs: Any) -> Any:
+        return self._call("export_snapshot", *args, **kwargs)
+
     def restore_snapshot(self, *args: Any, **kwargs: Any) -> Any:
         return self._call("restore_snapshot", *args, **kwargs)
 
@@ -716,7 +719,7 @@ def test_saves_page_binding_warning_apply_gate_and_snapshot_preview(
     assert preview_calls
     assert page.snapshot_preview.topLevelItem(0).text(1) == "old:0"
     assert page.snapshot_preview.topLevelItem(0).text(2) == "new:0"
-    assert "恢复快照会撤销" in page.snapshot_preview_hint.text()
+    assert "恢复只会更新模组列表" in page.snapshot_preview_hint.text()
     facade.results["preview_snapshot"] = SnapshotPreview(
         snapshot_tokens=("same:0",),
         current_tokens=("same:0",),
@@ -840,11 +843,11 @@ def test_diagnostics_page_groups_actions_export_and_cache_clear(
     monkeypatch.setattr(
         QMessageBox,
         "clickedButton",
-        lambda box: next(button for button in box.buttons() if button.text() == "完整备份并清理"),
+        lambda box: next(button for button in box.buttons() if button.text() == "导出完整备份"),
     )
     page.clear_cache_button.click()
     assert any(call[0] == "clear_shader_cache" for call in facade.calls)
-    assert any("backups" in notice and "稍慢" in notice for notice in context.notices)
+    assert any("backups" in notice and "原缓存未改动" in notice for notice in context.notices)
 
     context.set_language("en_US")
     assert page.title.text() == "Logs and Crash Diagnostics"
@@ -1233,6 +1236,11 @@ def test_saves_page_running_process_blocks_snapshot_restore(
     facade.state = stopped
     context.state_changed.emit(stopped)
     assert page.restore_button.isEnabled()
+    assert page.export_button.isEnabled()
+    facade.results["export_snapshot"] = tmp_path / "options.set.backup"
+    page.export_button.click()
+    assert any(call[0] == "export_snapshot" for call in facade.calls)
+    assert "options.set.backup" in page.status.text()
     page._apply_options()
     assert any(call[0] == "apply_active" for call in facade.calls)
     monkeypatch.setattr(QMessageBox, "exec", lambda box: 0)

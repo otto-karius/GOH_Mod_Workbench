@@ -200,7 +200,7 @@ class ImportDialog(QDialog):
 
     def _update_import_enabled(self) -> None:
         process = self.context.state.process_status
-        process_running = process is not None and process.running
+        process_running = process is not None and process.blocks_writes
         if process_running:
             if self._status_key != "ui.d.import.process_locked":
                 self._status_before_process_lock = (
@@ -241,7 +241,7 @@ class ImportDialog(QDialog):
             self.context.notice.emit(self.context.tr("ui.d.import.busy"))
             return
         process = self.context.state.process_status
-        if process is not None and process.running:
+        if process is not None and process.blocks_writes:
             self._update_import_enabled()
             return
         if (

@@ -1,4 +1,4 @@
-"""从用户原始 JPG 确定性生成品牌 PNG、SVG 包装和多尺寸 ICO。"""
+"""从用户原始 PNG 确定性生成品牌 PNG、SVG 包装和多尺寸 ICO。"""
 
 from __future__ import annotations
 
@@ -14,14 +14,14 @@ from PySide6.QtCore import QBuffer, QIODevice, QRect, QSize, Qt
 from PySide6.QtGui import QGuiApplication, QImage, QImageReader, QPainter
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
-DEFAULT_SOURCE = PROJECT_ROOT / "assets" / "branding" / "otto_karius_1957.jpg"
+DEFAULT_SOURCE = PROJECT_ROOT / "assets" / "branding" / "goh_workbench.png"
 DEFAULT_OUTPUT = PROJECT_ROOT / "assets" / "icons"
-EXPECTED_SOURCE_SIZE = (1454, 1437)
-EXPECTED_SOURCE_BYTES = 1_435_098
-EXPECTED_SOURCE_SHA256 = "99900cec64266cd7c47906fe04c7212c03036642add8c177fa95d708f21b10eb"
+EXPECTED_SOURCE_SIZE = (1024, 1024)
+EXPECTED_SOURCE_BYTES = 1_613_673
+EXPECTED_SOURCE_SHA256 = "637ad8c06b2137a66d770bf363567743f22084af2ce8925e082c1596f1b3b874"
 PNG_SIZE = 512
 ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
-MARGIN_RATIO = 0.04
+MARGIN_RATIO = 0.0
 
 
 class BrandingGenerationError(RuntimeError):
@@ -140,7 +140,7 @@ def _ico_bytes(frames: tuple[tuple[int, bytes], ...]) -> bytes:
 
 
 def generate(source: Path, output_dir: Path) -> dict[str, str]:
-    """生成全部确定性资源，并在前后验证原始 JPG 字节未变化。"""
+    """生成全部确定性资源，并在前后验证原始 PNG 字节未变化。"""
     original_hash = _sha256(source)
     image = _load_source(source)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -157,7 +157,7 @@ def generate(source: Path, output_dir: Path) -> dict[str, str]:
     )
     (output_dir / "app.ico").write_bytes(_ico_bytes(ico_frames))
     if _sha256(source) != original_hash:
-        raise BrandingGenerationError("生成过程中原始 JPG 被改写，已停止。")
+        raise BrandingGenerationError("生成过程中原始 PNG 被改写，已停止。")
     return {
         "source_sha256": original_hash,
         "app.png": _sha256(output_dir / "app.png"),

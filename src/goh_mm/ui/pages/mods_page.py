@@ -204,6 +204,10 @@ class ModsPage(QWidget):
         self.priority_hint = QLabel(self.active_panel)
         self.priority_hint.setObjectName("Muted")
         active_layout.addWidget(self.priority_hint)
+        self.drift = QLabel()
+        self.drift.setWordWrap(True)
+        self.drift.setTextFormat(Qt.TextFormat.PlainText)
+        active_layout.addWidget(self.drift)
 
         self.active_view = ModListView(self.context, active=True, parent=self.active_panel)
         self.active_view.setObjectName("activeModView")
@@ -462,6 +466,7 @@ class ModsPage(QWidget):
         """整体替换冻结状态；筛选、选择和语言相关数据均从内存重建。"""
         self._state = state
         self._records = state.catalogue.records
+        self._show_drift()
         selected_ref = self._selected_ref()
         selection_source = self._selection_source
         self._state_refreshing = True
@@ -599,7 +604,25 @@ class ModsPage(QWidget):
         if wid is not None:
             self._open_workshop(wid, steam=True)
 
+    def _show_drift(self) -> None:
+        rows = []
+        for change in self._state.catalogue.workshop_changes:
+            if change.changed:
+                rows.append(
+                    self.context.tr(
+                        "ui.b.mods.changed_manifest",
+                        item=change.workshop_id,
+                        old=change.previous_manifest,
+                        new=change.manifest,
+                    )
+                )
+            if change.pending:
+                rows.append(self.context.tr("ui.b.mods.pending_manifest", item=change.workshop_id))
+        self.drift.setText("\n".join(rows))
+        self.drift.setVisible(bool(rows))
+
     def retranslate_ui(self) -> None:
+        self._show_drift()
         """刷新所有静态文案并保留筛选、选择、预设和输入文本。"""
         tr = self.context.tr
         self.catalogue_title.setText(tr("ui.b.mods.catalogue_title"))
@@ -1402,7 +1425,7 @@ class ModsPage(QWidget):
 
     def _process_running(self) -> bool:
         status = self._state.process_status
-        return bool(status is not None and status.running)
+        return bool(status is not None and status.blocks_writes)
 
     def _update_banners(self) -> None:
         tr = self.context.tr

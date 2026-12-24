@@ -75,6 +75,10 @@ def compare_versions(left: str, right: str) -> int:
     return (normalized_left > normalized_right) - (normalized_left < normalized_right)
 
 
+def is_version_wildcard(value: str | None) -> bool:
+    return (value or "").strip().casefold() == "any"
+
+
 def check_version_compatibility(
     current_version: str | None,
     min_version: str | None,
@@ -83,7 +87,7 @@ def check_version_compatibility(
     """按 GEM 的 `any`、最小版本和最大版本规则判定兼容性。"""
     minimum = (min_version or "").strip()
     maximum = (max_version or "").strip()
-    if minimum.casefold() == "any" or maximum.casefold() == "any":
+    if is_version_wildcard(minimum) or is_version_wildcard(maximum):
         return VersionCompat.ANY
     if not minimum and not maximum:
         return VersionCompat.ANY

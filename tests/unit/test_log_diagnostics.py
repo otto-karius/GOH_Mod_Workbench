@@ -22,7 +22,6 @@ from goh_mm.core.models import (
     SaveModReport,
     VersionCompat,
 )
-from goh_mm.services import log_diagnostics_service as diagnostics_module
 from goh_mm.services.diagnostics_models import DiagnosticFinding, DiagnosticsReport
 from goh_mm.services.log_diagnostics_service import CacheSafetyError, LogDiagnosticsService
 
@@ -835,7 +834,7 @@ def test_export_redacts_forward_and_backslash_windows_paths_case_insensitively(
 
 
 def test_clear_shader_cache_backs_up_verifies_and_keeps_empty_root(tmp_path: Path) -> None:
-    """成功清理必须先完整备份、校验 SHA 并保留空 shader_cache。"""
+    """成功清理必须先完整备份、校验 SHA 并保留原 shader_cache。"""
     docs = tmp_path / "docs"
     cache = docs / "shader_cache"
     (cache / "dx11.0").mkdir(parents=True)
@@ -853,11 +852,12 @@ def test_clear_shader_cache_backs_up_verifies_and_keeps_empty_root(tmp_path: Pat
         progress=lambda current, total: progress.append((current, total)),
     )
 
-    assert result.cleared
+    assert not result.cleared
     assert result.backup_path is not None
     assert result.backup_path.name.startswith("shader_cache-")
     assert cache.is_dir()
-    assert tuple(cache.iterdir()) == ()
+    assert (cache / "dx11.0/a.bin").read_bytes() == b"alpha"
+    assert (cache / "b.bin").read_bytes() == b"beta"
     assert (result.backup_path / "dx11.0" / "a.bin").read_bytes() == b"alpha"
     assert (result.backup_path / "b.bin").read_bytes() == b"beta"
     assert progress
@@ -927,7 +927,7 @@ def test_clear_aborts_if_source_changes_before_commit(
 
     def rename_with_external_update(source: Path, target: Path, *args, **kwargs):
         nonlocal external_update_occurred
-        if Path(source) == cache and not external_update_occurred:
+        if Path(source).name.startswith(".pending-") and not external_update_occurred:
             data.write_bytes(b"external update")
             external_update_occurred = True
         return actual_rename(source, target, *args, **kwargs)
@@ -974,17 +974,17 @@ def test_clear_restores_original_cache_if_final_delete_fails(
     cache.mkdir(parents=True)
     original = cache / "keep.bin"
     original.write_bytes(b"keep")
-    original_rmtree = diagnostics_module.shutil.rmtree
+    original_rmtree = os.rename
     failed_once = False
 
     def fail_retired_once(path: Path, *args, **kwargs):
         nonlocal failed_once
-        if path.name.startswith(".shader_cache.retired-") and not failed_once:
+        if Path(path).name.startswith(".pending-") and not failed_once:
             failed_once = True
-            raise OSError("模拟目录删除失败")
+            raise OSError("模拟备份提交失败")
         return original_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(diagnostics_module.shutil, "rmtree", fail_retired_once)
+    monkeypatch.setattr(os, "rename", fail_retired_once)
     result = LogDiagnosticsService.clear_shader_cache(
         docs,
         tmp_path / "backups",
@@ -993,7 +993,8 @@ def test_clear_restores_original_cache_if_final_delete_fails(
 
     assert not result.cleared
     assert result.failure_reason
-    assert result.backup_path is not None
+    assert result.backup_path is None
+    assert failed_once
     assert (cache / "keep.bin").read_bytes() == b"keep"
 
 
@@ -1006,22 +1007,21 @@ def test_clear_final_delete_failure_preserves_newly_generated_cache_data(
     cache = docs / "shader_cache"
     cache.mkdir(parents=True)
     (cache / "keep.bin").write_bytes(b"original")
-    original_rmtree = diagnostics_module.shutil.rmtree
+    original_rmtree = os.rename
     failed_once = False
 
     def fail_retired_once(path: Path, *args, **kwargs):
         nonlocal failed_once
-        if path.name.startswith(".shader_cache.retired-") and not failed_once:
+        if Path(path).name.startswith(".pending-") and not failed_once:
             failed_once = True
             (cache / "new-generated.bin").write_bytes(b"new")
-            raise OSError("模拟目录删除失败")
+            raise OSError("模拟备份提交失败")
         return original_rmtree(path, *args, **kwargs)
 
-    monkeypatch.setattr(diagnostics_module.shutil, "rmtree", fail_retired_once)
+    monkeypatch.setattr(os, "rename", fail_retired_once)
     result = LogDiagnosticsService.clear_shader_cache(docs, tmp_path / "backups")
 
     assert not result.cleared
     assert (cache / "keep.bin").read_bytes() == b"original"
-    assert not (cache / "new-generated.bin").exists()
-    assert len(result.preserved_paths) == 1
-    assert (result.preserved_paths[0] / "new-generated.bin").read_bytes() == b"new"
+    assert failed_once
+    assert (cache / "new-generated.bin").read_bytes() == b"new"

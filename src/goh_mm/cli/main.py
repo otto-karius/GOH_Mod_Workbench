@@ -9,13 +9,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import NoReturn
 
-from goh_mm.application.facade import FacadeError, WorkbenchFacade
+from goh_mm.application.facade import FacadeError, FacadeProfileError, WorkbenchFacade
 from goh_mm.application.state import (
     WorkbenchDiagnostic,
 )
 from goh_mm.core.app_paths import AppPaths
 from goh_mm.core.exceptions import GohMMError
-from goh_mm.core.models import ProcessStatus, model_to_dict
+from goh_mm.core.models import ProcessStatus, WorkshopChange, model_to_dict
 
 
 @dataclass(frozen=True, slots=True)
@@ -41,6 +41,7 @@ class _StatusPayload:
     dirty: bool
     conflicts: _ConflictStatusPayload
     issues: tuple[WorkbenchDiagnostic, ...]
+    workshop_changes: tuple[WorkshopChange, ...]
 
 
 class _CliUsageError(Exception):
@@ -107,7 +108,10 @@ def _build_parser() -> _Parser:
     snapshot_commands = snapshots.add_subparsers(dest="snapshot_command", required=True)
     snapshot_list = snapshot_commands.add_parser("list", help="列出快照")
     snapshot_list.add_argument("--profile", help="Profile ID")
-    snapshot_restore = snapshot_commands.add_parser("restore", help="恢复快照")
+    export = snapshot_commands.add_parser("export", help="将完整快照导出至工作台离线目录")
+    export.add_argument("snapshot_id")
+    export.add_argument("--profile", help="Profile ID")
+    snapshot_restore = snapshot_commands.add_parser("restore", help="仅恢复快照中的模组加载顺序")
     snapshot_restore.add_argument("snapshot_id", help="清单元数据中的快照 ID")
     snapshot_restore.add_argument("--profile", help="Profile ID")
     return parser
@@ -210,6 +214,7 @@ def _status_payload(facade: WorkbenchFacade, profile_id: str | None) -> _StatusP
         dirty=state.active.dirty,
         conflicts=conflicts,
         issues=state.issues,
+        workshop_changes=state.catalogue.workshop_changes,
     )
 
 
@@ -311,6 +316,13 @@ def _audit_conflicts(
         f"{summary.total}（critical {summary.critical} / high {summary.high} / "
         f"medium {summary.medium} / low {summary.low}）"
     )
+    for hit in state.po_conflicts:
+        print(
+            f"[PO] {hit.locale} {hit.context} {hit.msgid!r} "
+            + " → ".join(f"{loc.ref} {loc.path}:{loc.line}" for loc in hit.locations)
+        )
+    for path in state.po_issues:
+        print(f"[PO] 无法完整解析 {path}")
     for conflict in state.conflicts:
         losers = "、".join(str(item) for item in conflict.losers)
         print(
@@ -342,7 +354,15 @@ def _diagnose(facade: WorkbenchFacade, *, json_output: bool) -> int:
 
 
 def _snapshots(facade: WorkbenchFacade, namespace: argparse.Namespace) -> int:
-    _refresh(facade, namespace.profile)
+    try:
+        _refresh(facade, namespace.profile)
+    except FacadeProfileError:
+        if (
+            namespace.snapshot_command not in {"list", "export"}
+            or not namespace.profile
+            or not facade.list_snapshots(namespace.profile)
+        ):
+            raise
     if namespace.snapshot_command == "list":
         snapshots = facade.list_snapshots(namespace.profile)
         if not snapshots:
@@ -353,6 +373,9 @@ def _snapshots(facade: WorkbenchFacade, namespace: argparse.Namespace) -> int:
                 f"{snapshot.snapshot_id} | {snapshot.created_at} | "
                 f"{snapshot.mod_count} 个模组 | {snapshot.reason}"
             )
+        return 0
+    if namespace.snapshot_command == "export":
+        print(facade.export_snapshot(namespace.snapshot_id, profile_id=namespace.profile))
         return 0
     result = facade.restore_snapshot(
         namespace.snapshot_id,

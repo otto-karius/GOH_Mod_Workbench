@@ -21,6 +21,7 @@ function Invoke-UvCommand {
     }
 }
 
+$savedFlags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location $projectRoot
 try {
     if (-not (Get-Command uv -ErrorAction SilentlyContinue)) {
@@ -35,6 +36,8 @@ try {
     Write-Host "同步构建依赖..."
     Invoke-UvCommand @("sync", "--frozen", "--group", "build")
 
+    . ./scripts/release_paths.ps1
+    Invoke-UvCommand @("run", "--no-sync", "maturin", "develop", "--locked", "--release", "--features", "extension-module", "-m", "native/Cargo.toml")
     $versionArgs = @("run", "--frozen", "python", $contractScript)
     if (-not [string]::IsNullOrWhiteSpace($Version)) {
         $versionArgs += @("--version", $Version)
@@ -53,8 +56,9 @@ try {
     $bundleDir = Join-Path "dist" $bundleName
     $zipPath = Join-Path "dist" "$bundleName.zip"
     $checksumPath = "$zipPath.sha256"
+    $setup = "dist/GOH_Mod_Workbench_v$($resolvedVersion)_Setup.exe"
     $existing = @(
-        @($bundleDir, $zipPath, $checksumPath) |
+        @($bundleDir, $zipPath, $checksumPath, $setup, "$setup.sha256") |
             Where-Object { Test-Path -LiteralPath $_ }
     )
     if ($existing.Count -gt 0 -and -not $Force) {
@@ -65,7 +69,7 @@ try {
     Write-Host "开始构建 $resolvedVersion（复用 packaging/build_exe.py）..."
     Invoke-UvCommand @(
         "run", "--frozen", "--group", "build", "python",
-        "packaging/build_exe.py", "--portable-zip"
+        "packaging/build_exe.py", "--portable-zip", "--inno-setup"
     )
 
     Write-Host "校验发布 ZIP、SHA-256 和内部布局..."
@@ -80,8 +84,9 @@ try {
     Write-Host "  ZIP：$((Resolve-Path -LiteralPath $zipPath).Path)"
     Write-Host "  SHA-256：$((Resolve-Path -LiteralPath $checksumPath).Path)"
     Write-Host ""
-    Write-Host "下一步：按 docs/github-release.md 在 GitHub Releases 上传这两个文件。"
+    Write-Host "下一步：按 docs/github-release.md 在 GitHub Releases 上传两种安装形式及各自的校验文件。"
 }
 finally {
+    $env:CARGO_ENCODED_RUSTFLAGS = $savedFlags
     Pop-Location
 }

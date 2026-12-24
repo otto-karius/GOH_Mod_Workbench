@@ -14,7 +14,6 @@ import pytest
 
 from goh_mm.core.models import ModRef, ModSource
 from goh_mm.core.process_guard import ProcessGuard
-from goh_mm.core.steam_discovery import SteamDiscovery
 from goh_mm.services.catalogue_service import CatalogueService
 from goh_mm.services.log_diagnostics_service import CacheSafetyError, LogDiagnosticsService
 from goh_mm.services.options_service import OptionsService
@@ -59,26 +58,26 @@ def test_actual_windows_junction_cache_is_rejected_without_touching_target(tmp_p
             cache.rmdir()
 
 
-def test_real_saves_keep_independently_observed_bindings_and_cannot_swap_sources(
-    real_environment: dict[str, Any], tmp_path: Path
+def test_fake_saves_keep_independently_observed_bindings_and_cannot_swap_sources(
+    fake_install: dict[str, Any], tmp_path: Path
 ) -> None:
-    """7 份真实存档逐个比对原始绑定，本地缺失时不能把同名工坊版冒充就绪。"""
-    discovery = SteamDiscovery().discover()
+    """7 份合成存档逐个比对原始绑定，本地缺失时不能把同名工坊版冒充就绪。"""
+    discovery = fake_install["discovery"].discover()
     catalogue = CatalogueService(current_game_version=discovery.game_version).scan(
         local_mods_path=discovery.mods_dir,
         workshop_path=discovery.workshop_path,
     )
-    profile_id = next(item["id"] for item in real_environment["profiles"] if item["id"].isdigit())
+    profile_id = next(item["id"] for item in fake_install["profiles"] if item["id"].isdigit())
     profile = discovery.docs_root / "profiles" / profile_id
     active = OptionsService(profile / "options.set", tmp_path / "snapshots").read_mod_tokens()
     originals = {
         Path(item["path"]): hashlib.sha256(Path(item["path"]).read_bytes()).hexdigest()
-        for item in real_environment["saves"]
+        for item in fake_install["saves"]
     }
     result = SaveInspectorService().scan_profile(profile, catalogue.records, active)
     assert not result.issues
-    assert len(result.reports) == len(real_environment["saves"]) == 7
-    expected = {Path(item["path"]): item for item in real_environment["saves"]}
+    assert len(result.reports) == len(fake_install["saves"]) == 7
+    expected = {Path(item["path"]): item for item in fake_install["saves"]}
     super_menu_reports = []
     for report in result.reports:
         block = re.search(
@@ -101,16 +100,16 @@ def test_real_saves_keep_independently_observed_bindings_and_cannot_swap_sources
         assert hashlib.sha256(path.read_bytes()).hexdigest() == digest
 
 
-def test_real_logs_detect_campaign_context_msaa_and_fold_known_noise(
-    real_environment: dict[str, Any],
+def test_fake_logs_detect_campaign_context_msaa_and_fold_known_noise(
+    fake_install: dict[str, Any],
 ) -> None:
-    """真实日志须检出征服上下文及 8x 风险，同时把原版常见噪声保留为 noise。"""
-    docs = Path(real_environment["docs_root"])
-    profile = next(item["id"] for item in real_environment["profiles"] if item["id"].isdigit())
+    """合成日志须检出征服上下文及 8x 风险，同时把原版常见噪声保留为 noise。"""
+    docs = Path(fake_install["docs_root"])
+    profile = next(item["id"] for item in fake_install["profiles"] if item["id"].isdigit())
     report = LogDiagnosticsService().scan(
         docs,
         options_path=docs / "profiles" / profile / "options.set",
-        game_root=Path(real_environment["game_root"]),
+        game_root=Path(fake_install["game_root"]),
     )
     assert len(report.scanned_files) == 6
     assert report.render_settings is not None
@@ -252,7 +251,7 @@ def test_render_resolution_does_not_report_an_inactive_custom_mode(
 
 
 def test_cache_clear_keeps_verified_backup_and_other_documents(tmp_path: Path) -> None:
-    """清理成功后缓存根保留为空，完整备份与无关文档必须仍在。"""
+    """清理成功后缓存根保留原样，完整备份与无关文档必须仍在。"""
     docs = tmp_path / "docs"
     cache = docs / "shader_cache"
     (cache / "dx11.0" / "empty").mkdir(parents=True)
@@ -262,9 +261,9 @@ def test_cache_clear_keeps_verified_backup_and_other_documents(tmp_path: Path) -
     result = LogDiagnosticsService.clear_shader_cache(
         docs, tmp_path / "backups", guard=ProcessGuard(process_probe=lambda: ())
     )
-    assert result.cleared
+    assert not result.cleared
     assert cache.is_dir()
-    assert list(cache.iterdir()) == []
+    assert (cache / "dx11.0/shader.bin").read_bytes() == b"compiled shader"
     assert result.backup_path is not None
     assert (result.backup_path / "dx11.0/shader.bin").read_bytes() == b"compiled shader"
     assert (result.backup_path / "dx11.0/empty").is_dir()
@@ -302,7 +301,7 @@ def test_cache_change_at_filesystem_commit_survives_a_failed_clear(
 
     def rename_with_external_update(source, target, *args, **kwargs):
         nonlocal external_update_occurred
-        if Path(source) == cache and not external_update_occurred:
+        if Path(source).name.startswith(".pending-") and not external_update_occurred:
             data.write_bytes(b"external update")
             external_update_occurred = True
         return actual_rename(source, target, *args, **kwargs)
@@ -314,3 +313,31 @@ def test_cache_change_at_filesystem_commit_survives_a_failed_clear(
     assert external_update_occurred
     assert not result.cleared
     assert data.read_bytes() == b"external update"
+
+
+@pytest.mark.parametrize(("count", "broken"), [(0, 0), (1, 0), (5, 0), (50, 0), (10, 2)])
+def test_save_inventory_is_complete_without_swapping_sources(tmp_path, count, broken):
+    """独立构造不同规模与损坏组合，逐路径核对报告、来源、错误和原始字节。"""
+    profile = tmp_path / "case"
+    saves = profile / "save"
+    saves.mkdir(parents=True)
+    expected = {}
+    corrupt = set()
+    for i in range(count):
+        path = saves / f"{i}.sav"
+        if i < broken:
+            path.write_bytes(b"not a zip")
+            corrupt.add(path)
+        else:
+            token = f"local_{i}:0" if i % 2 else f"mod_{1000 + i}:0"
+            with zipfile.ZipFile(path, "x") as archive:
+                archive.writestr("status", '{saveinfo {mods "' + token + '"}}')
+            expected[path] = (token,)
+    before = {path: path.read_bytes() for path in saves.iterdir()}
+    result = SaveInspectorService().scan_profile(profile, (), ())
+    assert len(result.reports) == len(expected)
+    assert {r.save_path: r.required_tokens for r in result.reports} == expected
+    assert len(result.issues) == broken
+    assert {item.save_path for item in result.issues} == corrupt
+    assert all(not SaveInspectorService.make_sync_plan(r).can_apply for r in result.reports)
+    assert {path: path.read_bytes() for path in saves.iterdir()} == before

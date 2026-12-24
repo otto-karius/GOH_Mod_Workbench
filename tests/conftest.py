@@ -62,7 +62,7 @@ sys.addaudithook(_audit_read_only)
 
 
 @pytest.fixture(scope="session")
-def real_environment() -> dict:
+def environment_record() -> dict:
     """读取独立观察样本；缺少本机样本只影响真实环境集成，不跳过普通测试。"""
     evidence = Path(__file__).resolve().parents[1] / "docs/evidence/real-environment.json"
     if not evidence.is_file():
@@ -71,13 +71,13 @@ def real_environment() -> dict:
 
 
 @pytest.fixture(autouse=True)
-def forbid_protected_mutations(real_environment: dict) -> Iterator[None]:
+def forbid_protected_mutations(environment_record: dict) -> Iterator[None]:
     """全部测试写入仅限临时副本，防线与被测业务实现相互独立。"""
     global _protected_roots, _runtime_protection_active
     _protected_roots = tuple(
-        Path(real_environment[key]).resolve()
+        Path(environment_record[key]).resolve()
         for key in ("game_root", "workshop_root", "docs_root")
-        if key in real_environment
+        if key in environment_record
     )
     _runtime_protection_active = True
     try:

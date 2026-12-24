@@ -21,6 +21,7 @@ from goh_mm.core.external_process import (
     run_external,
     startfile_external,
 )
+from goh_mm.core.fs_utils import commit_temp_file
 from goh_mm.core.process_guard import ProcessGuard
 from goh_mm.core.windows_security import (
     ProcessIntegrity,
@@ -75,6 +76,7 @@ def _fallback_windows_parse(command_line: str) -> tuple[str, ...]:
     """按 Microsoft C 参数规则解析，供非 Windows 测试与静态验证使用。"""
     arguments: list[str] = []
     index = 0
+    in_quotes = False
     length = len(command_line)
     while index < length:
         while index < length and command_line[index].isspace():
@@ -191,17 +193,22 @@ class LauncherService:
         self._launch_lock = threading.RLock()
         self._active_process: ProcessHandle | None = None
 
-    def launch(
+    def preflight(
         self,
         mode: LaunchMode = "steam",
         *,
         extra_args: str | Sequence[str] = (),
         no_mods: bool = False,
         safe: bool = False,
-    ) -> LaunchResult:
-        """用户显式调用后才启动 Steam URI 或游戏可执行文件。"""
+    ) -> LaunchRequest:
+        """只校验进程、权限、参数与目标，不启动游戏。"""
         with self._launch_lock:
-            self.guard.ensure_stopped()
+            if isinstance(self.guard, ProcessGuard) and self.guard.monitor_game:
+                status = self.guard.status()
+                if status.running:
+                    raise ProcessRunningError(status.process_name or "GoH", status.pid)
+            else:
+                self.guard.ensure_stopped()
             proc_integrity = self._integrity_fn()
             if os.name == "nt" and proc_integrity.is_low:
                 fix_cmd = build_icacls_fix_command(self.game_root)
@@ -221,12 +228,27 @@ class LauncherService:
             self._append_flag(arguments, "-no_mods", no_mods)
             self._append_flag(arguments, "-safe", safe)
             if mode == "steam":
-                request = self._steam_request(tuple(arguments))
+                return self._steam_request(tuple(arguments))
+            if mode == "exe":
+                return self._exe_request(tuple(arguments))
+            raise LauncherError(f"未知启动模式：{mode}")
+
+    def launch(
+        self,
+        mode: LaunchMode = "steam",
+        *,
+        extra_args: str | Sequence[str] = (),
+        no_mods: bool = False,
+        safe: bool = False,
+    ) -> LaunchResult:
+        """用户显式调用后才启动 Steam URI 或游戏可执行文件。"""
+        with self._launch_lock:
+            request = self.preflight(mode, extra_args=extra_args, no_mods=no_mods, safe=safe)
+            if mode == "steam":
                 logger.info("通过 Steam URI 启动游戏：%s", request.target)
                 self.uri_opener(request.target)
                 return LaunchResult(request=request)
             if mode == "exe":
-                request = self._exe_request(tuple(arguments))
                 logger.info(
                     "直接启动游戏主程序：%s args=%s",
                     request.target,
@@ -300,11 +322,12 @@ class LauncherService:
             if not temporary.is_file() or temporary.stat().st_size == 0:
                 raise LauncherError("PowerShell 未生成有效快捷方式文件。")
             assert_no_link_components(output.parent)
-            if output.exists() and not overwrite:
+            try:
+                commit_temp_file(temporary, output, overwrite=overwrite)
+            except FileExistsError as exc:
                 raise ShortcutConflictError(
                     f"快捷方式生成期间出现同名文件：{output}。既有文件未改动。"
-                )
-            os.replace(temporary, output)
+                ) from exc
         except Exception:
             temporary.unlink(missing_ok=True)
             raise

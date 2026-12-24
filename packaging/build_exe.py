@@ -35,7 +35,7 @@ BUILD_EVIDENCE_ROOT = PROJECT_ROOT / "build"
 EXE_NAME = "GOH_Mod_Workbench.exe"
 CLI_EXE_NAME = "GOH_Mod_Workbench_CLI.exe"
 APP_NAME = "GOH_Mod_Workbench"
-APP_VERSION = "1.6.0"
+APP_VERSION = "2.0.3"
 PORTABLE_BUNDLE_NAME = f"GOH_Mod_Workbench_v{APP_VERSION}_Portable"
 _SKIP_PARTS = frozenset({"__pycache__", ".pytest_cache"})
 _SKIP_SUFFIXES = frozenset({".pyc", ".pyo"})
@@ -53,7 +53,7 @@ _FORBIDDEN_PRODUCT_NAMES = frozenset(
 _FORBIDDEN_PRODUCT_SUFFIXES = frozenset(
     {".pak", ".sav", ".log", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm"}
 )
-_BRANDING_SOURCE_SHA256 = "99900cec64266cd7c47906fe04c7212c03036642add8c177fa95d708f21b10eb"
+_BRANDING_SOURCE_SHA256 = "637ad8c06b2137a66d770bf363567743f22084af2ce8925e082c1596f1b3b874"
 _BRANDING_ICO_SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
@@ -234,15 +234,15 @@ def _validate_locale_pair(
 
 
 def _validate_branding_assets(assets_root: Path) -> None:
-    """校验原始照片、嵌入 PNG 的 SVG 与七帧 ICO 的确定性结构。"""
-    source = assets_root / "branding" / "otto_karius_1957.jpg"
+    """校验原始徽标、嵌入 PNG 的 SVG 与七帧 ICO 的确定性结构。"""
+    source = assets_root / "branding" / "goh_workbench.png"
     png = assets_root / "icons" / "app.png"
     svg = assets_root / "icons" / "app.svg"
     ico = assets_root / "icons" / "app.ico"
     for path in (source, png, svg, ico):
         _require_file(path)
     if _sha256_file(source) != _BRANDING_SOURCE_SHA256:
-        raise BuildError("发行品牌源 JPG 与用户原始 SHA-256 不一致。")
+        raise BuildError("发行品牌源 PNG 与用户原始 SHA-256 不一致。")
     png_bytes = png.read_bytes()
     if not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
         raise BuildError("app.png 不是有效 PNG。")
@@ -321,7 +321,7 @@ def _validate_product(app_dir: Path = APP_DIST) -> dict[str, Any]:
         "assets/icons/app.svg",
         "assets/icons/app.ico",
         "assets/icons/app.png",
-        "assets/branding/otto_karius_1957.jpg",
+        "assets/branding/goh_workbench.png",
         "goh_mm/i18n/locales/zh_CN.json",
         "goh_mm/i18n/locales/en_US.json",
     ):
@@ -335,7 +335,7 @@ def _validate_product(app_dir: Path = APP_DIST) -> dict[str, Any]:
         ASSETS_ROOT / "icons" / "app.svg",
         ASSETS_ROOT / "icons" / "app.ico",
         ASSETS_ROOT / "icons" / "app.png",
-        ASSETS_ROOT / "branding" / "otto_karius_1957.jpg",
+        ASSETS_ROOT / "branding" / "goh_workbench.png",
     )
     for source in branding_sources:
         relative = source.relative_to(ASSETS_ROOT)
@@ -345,6 +345,13 @@ def _validate_product(app_dir: Path = APP_DIST) -> dict[str, Any]:
     _validate_branding_assets(internal / "assets")
 
     all_files = [path for path in app_dir.rglob("*") if path.is_file()]
+    extensions = [p for p in all_files if p.match("goh_mm_native*.pyd")]
+    if (
+        len(extensions) != 1
+        or extensions[0].stat().st_size > 5000000
+        or any("webengine" in p.name.lower() for p in all_files)
+    ):
+        raise BuildError("Native extension or Qt footprint invalid")
     qwindows = _find_first(
         [path for path in all_files if path.name.casefold() == "qwindows.dll"],
         description="Qt platforms/qwindows.dll",
@@ -722,6 +729,14 @@ def build(*, development: bool = False, portable_zip: bool = False) -> dict[str,
         "cli_smoke": cli_smoke,
         "product_files": product_files,
     }
+    # Build command and temporary fixture paths stay local.
+    (BUILD_EVIDENCE_ROOT / "local-smoke.json").write_text(
+        json.dumps(
+            {"command": manifest.pop("command"), "smoke": manifest.pop("cli_smoke")},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
     manifest_path = APP_DIST / "build-manifest.json"
     manifest_path.write_text(
         json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
@@ -731,7 +746,10 @@ def build(*, development: bool = False, portable_zip: bool = False) -> dict[str,
     shutil.copy2(manifest_path, latest_manifest)
     if portable_zip:
         portable_info = _package_portable_zip(APP_DIST)
-        manifest["portable_bundle"] = portable_info
+        manifest["portable_bundle"] = {
+            k: Path(v).name if k.endswith(("_path", "_dir")) else v
+            for k, v in portable_info.items()
+        }
         manifest_path.write_text(
             json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
             encoding="utf-8",
@@ -760,11 +778,22 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="在 dist 下输出带 portable.flag 的纯净便携目录、ZIP 与 SHA256",
     )
+    parser.add_argument("--inno-setup", action="store_true")
     arguments = parser.parse_args(sys.argv[1:] if argv is None else argv)
     before_snapshot: dict[str, str] | None = None
     try:
         before_snapshot = _snapshot_inputs()
         build(development=arguments.development, portable_zip=arguments.portable_zip)
+        if arguments.inno_setup:
+            compiler = shutil.which("ISCC.exe") or str(
+                Path(os.environ["PROGRAMFILES(X86)"]) / "Inno Setup 6/ISCC.exe"
+            )
+            setup = DIST_ROOT / f"{APP_NAME}_v{APP_VERSION}_Setup.exe"
+            subprocess.run([compiler, "/Q", str(SPEC_PATH.with_suffix(".iss"))], check=True)
+            _require_file(setup)
+            setup.with_suffix(".exe.sha256").write_text(
+                f"{_sha256_file(setup)} *{setup.name}\n", encoding="ascii"
+            )
     except (BuildError, OSError, ValueError, json.JSONDecodeError) as exc:
         failure_path = _write_failure_evidence(
             message=str(exc),

@@ -15,4 +15,22 @@ data/
 docs/evidence/**/appdata/
 pytest-of-*/
 *.log
+native/target/
+docs/evidence/
+docs/milestones/
+docs/engineering/
+docs/architecture/
+design/
+.env
+.env.*
+*.pyd
+*.pdb
+*.sav
+*.sqlite*
+*.db
+config.json
+options.set
+coverage.json
+*.pem
+*.key
 

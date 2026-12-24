@@ -101,8 +101,10 @@ def test_zip_preview_is_read_only_and_confirmed_replacement_has_complete_backup(
     preview = service.inspect_source(archive, "review")
     assert preview.file_count == 2
     assert not (game / "mods").exists()
-    target = _write_mod(game / "mods/review", b"old")
-    (target / "old_only.txt").write_bytes(b"old only")
+    previous = _write_mod(tmp_path / "previous", b"old")
+    (previous / "old_only.txt").write_bytes(b"old only")
+    target = service.import_mod(previous, "review").target_path
+    assert target is not None
     sibling = _write_mod(game / "mods/keep", b"unrelated")
     with pytest.raises(ImportConflictError):
         service.import_mod(archive, "review")

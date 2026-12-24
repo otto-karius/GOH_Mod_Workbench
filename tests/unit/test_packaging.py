@@ -93,13 +93,17 @@ def _make_minimal_product(
     app.mkdir(parents=True)
     (app / "GOH_Mod_Workbench.exe").write_bytes(b"MZ")
     (app / "GOH_Mod_Workbench_CLI.exe").write_bytes(b"MZ")
+    import goh_mm_native
+
+    extension = next(Path(goh_mm_native.__file__).parent.glob("goh_mm_native*.pyd"))
     shutil_targets = (
+        (extension, internal / extension.name),
         (PROJECT_ROOT / "assets/icons/app.svg", internal / "assets/icons/app.svg"),
         (PROJECT_ROOT / "assets/icons/app.ico", internal / "assets/icons/app.ico"),
         (PROJECT_ROOT / "assets/icons/app.png", internal / "assets/icons/app.png"),
         (
-            PROJECT_ROOT / "assets/branding/otto_karius_1957.jpg",
-            internal / "assets/branding/otto_karius_1957.jpg",
+            PROJECT_ROOT / "assets/branding/goh_workbench.png",
+            internal / "assets/branding/goh_workbench.png",
         ),
         (
             PROJECT_ROOT / "src/goh_mm/i18n/locales/zh_CN.json",
@@ -143,6 +147,9 @@ def test_product_validation_accepts_required_fake_onedir(
     assert result["qwindows"].endswith("qwindows.dll")
     assert result["qjpeg_plugin"].endswith("qjpeg.dll")
     assert result["qtawesome_charmap"].endswith("charmap.json")
+    next((app / "_internal").glob("goh_mm_native*.pyd")).unlink()
+    with pytest.raises(build_exe.BuildError, match="Native extension"):
+        build_exe._validate_product(app)
 
 
 def test_product_validation_rejects_forbidden_game_files_and_runtime_data(tmp_path: Path) -> None:
@@ -166,16 +173,16 @@ def test_product_validation_rejects_forbidden_game_files_and_runtime_data(tmp_pa
 
 
 def test_branding_source_photo_is_unmodified_copy() -> None:
-    """项目内品牌 JPG 必须与用户原图字节完全一致。"""
-    source = PROJECT_ROOT / "assets/branding/otto_karius_1957.jpg"
+    """项目内品牌 PNG 必须与用户原图字节完全一致。"""
+    source = PROJECT_ROOT / "assets/branding/goh_workbench.png"
     readme = (PROJECT_ROOT / "README.md").read_text(encoding="utf-8")
 
-    assert source.stat().st_size == 1_435_098
+    assert source.stat().st_size == 1_613_673
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        "99900cec64266cd7c47906fe04c7212c03036642add8c177fa95d708f21b10eb"
+        "637ad8c06b2137a66d770bf363567743f22084af2ce8925e082c1596f1b3b874"
     )
     assert "by Otto Karius" in readme
-    assert "assets/branding/otto_karius_1957.jpg" in readme
+    assert "assets/branding/goh_workbench.png" in readme
 
 
 def test_failure_manifest_is_serializable(tmp_path: Path, monkeypatch) -> None:

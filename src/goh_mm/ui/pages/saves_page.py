@@ -6,8 +6,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, Signal
-from PySide6.QtGui import QBrush, QColor
+from PySide6.QtCore import QBuffer, QIODevice, QSize, Qt, Signal
+from PySide6.QtGui import QBrush, QColor, QImageReader, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QDialog,
@@ -31,9 +31,12 @@ from PySide6.QtWidgets import (
 )
 
 from goh_mm.application.state import SnapshotPreview, WorkbenchState
+from goh_mm.core.constants import DLC_BY_PACK
 from goh_mm.core.models import ModSource, OptionsRestoreResult, OptionsSnapshot, SaveModReport
 from goh_mm.services.diagnostics_models import SaveScanResult
+from goh_mm.services.workshop_history import screenshot
 from goh_mm.ui.context import UiContext
+from goh_mm.ui.file_actions import cleanup
 
 _JOB_SAVES = "ui.c.saves.scan"
 _JOB_SNAPSHOTS = "ui.c.saves.snapshots"
@@ -187,6 +190,15 @@ class SavesPage(QWidget):
         warning_layout.addWidget(self.warning_label)
         self.warning_card.hide()
         detail_layout.addWidget(self.warning_card)
+        self.thumbnail = QLabel()
+        self.thumbnail.setMaximumHeight(128)
+        self.thumbnail.hide()
+        self.save_evidence = QLabel()
+        self.save_evidence.setTextFormat(Qt.TextFormat.PlainText)
+        self.save_evidence.setWordWrap(True)
+        self.save_evidence.hide()
+        detail_layout.addWidget(self.thumbnail)
+        detail_layout.addWidget(self.save_evidence)
         self.token_table = _named(QTableWidget(0, 5), "SaveTokenTable")
         self.token_table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.token_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -203,6 +215,9 @@ class SavesPage(QWidget):
         self.apply_save_button = _named(QPushButton(), "ApplySaveOrderButton")
         self.apply_save_button.setProperty("primary", True)
         actions.addStretch(1)
+        self.delete_save_button = QPushButton()
+        self.delete_save_button.clicked.connect(self._delete_save)
+        actions.addWidget(self.delete_save_button)
         actions.addWidget(self.apply_save_button)
         detail_layout.addLayout(actions)
         detail_split.addWidget(detail)
@@ -254,6 +269,8 @@ class SavesPage(QWidget):
         self.restore_button = _named(QPushButton(), "RestoreSnapshotButton")
         preview_actions = QHBoxLayout()
         preview_actions.addStretch(1)
+        self.export_button = _named(QPushButton(), "ExportSnapshotButton")
+        preview_actions.addWidget(self.export_button)
         preview_actions.addWidget(self.restore_button)
         preview_layout.addLayout(preview_actions)
         splitter.addWidget(preview)
@@ -264,6 +281,7 @@ class SavesPage(QWidget):
     def _connect(self) -> None:
         self.refresh_button.clicked.connect(self._reload)
         self.apply_save_button.clicked.connect(self._apply_selected_save)
+        self.export_button.clicked.connect(self._export_selected_snapshot)
         self.restore_button.clicked.connect(self._restore_selected_snapshot)
         self.context.state_changed.connect(self.set_state)
         self.context.language_changed.connect(self.retranslate_ui)
@@ -328,6 +346,11 @@ class SavesPage(QWidget):
             self._clear_save_details()
             self._pending_save_path = pending
         self.tabs.setCurrentIndex(0)
+
+    def _delete_save(self) -> None:
+        report = self.selected_report()
+        if report is not None:
+            cleanup(self, self.context, self._start_save_scan, report.save_path)
 
     def _reload(self) -> None:
         self._start_save_scan()
@@ -538,11 +561,57 @@ class SavesPage(QWidget):
         self._render_save_details(report)
         self._update_controls()
 
+    def _show_evidence(self, report: SaveModReport | None) -> None:
+        self.thumbnail.clear()
+        self.thumbnail.hide()
+        self.save_evidence.hide()
+        if report is None:
+            return
+        data = screenshot(report.save_path)
+        if data:
+            buffer = QBuffer()
+            buffer.setData(data)
+            buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+            reader = QImageReader(buffer, b"jpeg")
+            size = reader.size()
+            if size.isValid() and 0 < size.width() * size.height() <= 16_777_216:
+                reader.setScaledSize(
+                    size.scaled(QSize(228, 128), Qt.AspectRatioMode.KeepAspectRatio)
+                )
+                image = reader.read()
+                if not image.isNull():
+                    self.thumbnail.setPixmap(QPixmap.fromImage(image))
+                    self.thumbnail.show()
+        rows = []
+        dlc = dict(self._state.catalogue.dlc)
+        for token in report.required_tokens:
+            name = token.split(":")[0].casefold()
+            app = DLC_BY_PACK.get(name) or DLC_BY_PACK.get(name + ".pak") or name
+            if dlc.get(app) is False:
+                rows.append(self.context.tr("ui.c.saves.missing_dlc", item=app))
+            for item in self._state.catalogue.workshop_items:
+                if (
+                    name == "mod_" + item.workshop_id
+                    and report.timestamp > 0
+                    and item.time_updated > report.timestamp
+                ):
+                    rows.append(
+                        self.context.tr(
+                            "ui.c.saves.newer_mod",
+                            item=item.workshop_id,
+                            seconds=item.time_updated - report.timestamp,
+                        )
+                    )
+        self.save_evidence.setText("\n".join(rows))
+        self.save_evidence.setVisible(bool(rows))
+
     def _clear_save_details(self) -> None:
+        self._show_evidence(None)
         self.token_table.setRowCount(0)
         self.warning_card.hide()
 
     def _render_save_details(self, report: SaveModReport | None) -> None:
+        self._show_evidence(report)
         self.token_table.setRowCount(0)
         self.warning_card.hide()
         if report is None:
@@ -651,7 +720,7 @@ class SavesPage(QWidget):
             self.context.tr("ui.c.saves.apply_options"),
             QMessageBox.ButtonRole.AcceptRole,
         )
-        running = bool(self._state.process_status and self._state.process_status.running)
+        running = bool(self._state.process_status and self._state.process_status.blocks_writes)
         apply_button.setEnabled(not running)
         save_button = box.addButton(
             self.context.tr("ui.c.saves.save_preset"),
@@ -671,7 +740,7 @@ class SavesPage(QWidget):
             self.context.notice.emit(self.context.tr("ui.c.saves.draft_only"))
 
     def _apply_options(self) -> None:
-        if self._state.process_status is not None and self._state.process_status.running:
+        if self._state.process_status is not None and self._state.process_status.blocks_writes:
             self.context.error.emit(self.context.tr("ui.c.saves.apply_locked"))
             return
         facade = self.context.facade
@@ -824,11 +893,28 @@ class SavesPage(QWidget):
             summary += " " + self.context.tr("ui.c.saves.snapshot_order_changed")
         self.snapshot_preview_hint.setText(summary)
 
+    def _export_selected_snapshot(self) -> None:
+        snapshot = self.selected_snapshot()
+        if snapshot is None or not self.export_button.isEnabled():
+            return
+        profile_id = self._profile_id
+        facade = self.context.facade
+        if not self.context.run_job(
+            "ui.c.saves.export",
+            lambda _job: facade.export_snapshot(snapshot.snapshot_id, profile_id=profile_id),
+            on_success=lambda path: self.status.setText(
+                self.context.tr("ui.c.saves.exported", path=str(path))
+            ),
+            on_error=self.status.setText,
+            mutating=True,
+        ):
+            self.status.setText(self.context.tr("ui.c.saves.task_unavailable"))
+
     def _restore_selected_snapshot(self) -> None:
         snapshot = self.selected_snapshot()
         if snapshot is None:
             return
-        if self._state.process_status is not None and self._state.process_status.running:
+        if self._state.process_status is not None and self._state.process_status.blocks_writes:
             self.context.error.emit(self.context.tr("ui.c.saves.restore_locked"))
             return
         box = QMessageBox(self)
@@ -953,11 +1039,13 @@ class SavesPage(QWidget):
             self._set_job_loading(key, False)
 
     def _update_controls(self) -> None:
-        running = bool(self._state.process_status and self._state.process_status.running)
+        running = bool(self._state.process_status and self._state.process_status.blocks_writes)
         report_ready = self.selected_report() is not None
         snapshot_ready = self.selected_snapshot() is not None
         self.refresh_button.setEnabled(self._profile_id is not None and not self._loading_keys)
+        self.delete_save_button.setEnabled(report_ready and not running and not self._loading_keys)
         self.apply_save_button.setEnabled(report_ready)
+        self.export_button.setEnabled(snapshot_ready and not running and not self._loading_keys)
         self.restore_button.setEnabled(snapshot_ready and not running and not self._loading_keys)
 
     def retranslate_ui(self) -> None:
@@ -995,6 +1083,7 @@ class SavesPage(QWidget):
             ]
         )
         self.warning_label.setText(self.context.tr("ui.c.saves.local_workshop_warning"))
+        self.delete_save_button.setText(self.context.tr("ui.c.saves.delete"))
         self.apply_save_button.setText(self.context.tr("ui.c.saves.apply_order"))
         self.snapshot_preview_title.setText(self.context.tr("ui.c.saves.snapshot_preview"))
         self.snapshot_preview_hint.setText(self.context.tr("ui.c.saves.snapshot_direction"))
@@ -1007,6 +1096,7 @@ class SavesPage(QWidget):
         )
         if self._last_snapshot_preview is not None:
             self._render_snapshot_preview(self._last_snapshot_preview)
+        self.export_button.setText(self.context.tr("ui.c.saves.export"))
         self.restore_button.setText(self.context.tr("ui.c.saves.restore"))
         if self._scan is not None:
             self._render_saves(self._scan)

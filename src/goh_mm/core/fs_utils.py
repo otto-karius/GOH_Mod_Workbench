@@ -55,7 +55,7 @@ def timestamp_token(moment: datetime | None = None) -> str:
 
 
 def _fsync_file(file_path: Path) -> None:
-    with file_path.open("rb") as stream:
+    with file_path.open("r+b") as stream:
         os.fsync(stream.fileno())
 
 
@@ -74,7 +74,24 @@ def _fsync_directory(directory: Path) -> None:
         os.close(descriptor)
 
 
-def atomic_write_bytes(path: Path, data: bytes) -> None:
+def commit_temp_file(source: Path, target: Path, *, overwrite: bool) -> None:
+    """Commit a completed same-directory file without a check/replace race."""
+    if overwrite:
+        os.replace(source, target)
+    elif os.name == "nt":
+        os.rename(source, target)
+    else:
+        os.link(source, target)
+        source.unlink()
+
+
+def atomic_write_bytes(
+    path: Path,
+    data: bytes,
+    *,
+    overwrite: bool = True,
+    before_replace: Callable[[], None] | None = None,
+) -> None:
     """使用同目录临时文件、flush、fsync 和 replace 原子写入。"""
     target = Path(path)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -92,7 +109,9 @@ def atomic_write_bytes(path: Path, data: bytes) -> None:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary_path, target)
+        if before_replace is not None:
+            before_replace()
+        commit_temp_file(temporary_path, target, overwrite=overwrite)
         temporary_path = None
         _fsync_directory(target.parent)
     except OSError as exc:
@@ -301,11 +320,11 @@ def _is_link_like(path: Path) -> bool:
     return bool(reparse_flag and attributes & reparse_flag)
 
 
-def _assert_no_link_components(path: Path) -> None:
+def assert_no_link_components(path: Path) -> None:
     current = path
     while True:
         if _is_link_like(current):
-            raise ArchiveSecurityError(f"解压目标路径包含链接或 reparse point：{current}")
+            raise ArchiveSecurityError(f"目标路径包含链接或 reparse point：{current}")
         parent = current.parent
         if parent == current:
             return
@@ -313,7 +332,7 @@ def _assert_no_link_components(path: Path) -> None:
 
 
 def _validate_existing_targets(destination: Path, plans: tuple[_ZipEntryPlan, ...]) -> None:
-    _assert_no_link_components(destination)
+    assert_no_link_components(destination)
     if destination.exists() and not destination.is_dir():
         raise ArchiveSecurityError("解压目标必须是目录。")
     for plan in plans:
@@ -321,7 +340,7 @@ def _validate_existing_targets(destination: Path, plans: tuple[_ZipEntryPlan, ..
         for index in range(len(parts)):
             target = destination.joinpath(*parts[: index + 1])
             is_final = index == len(parts) - 1
-            _assert_no_link_components(target)
+            assert_no_link_components(target)
             if not is_final:
                 if target.exists() and not target.is_dir():
                     raise ArchiveSecurityError(f"解压目标父路径不是目录：{target}")
@@ -492,7 +511,7 @@ def safe_extract_zip(
                 for missing_directory in reversed(missing_parents):
                     missing_directory.mkdir()
                     created_directories.append(missing_directory)
-                _assert_no_link_components(target.parent)
+                assert_no_link_components(target.parent)
                 try:
                     with (
                         (staging_root.joinpath(*plan.relative_path.parts)).open("rb") as source,

@@ -1,4 +1,4 @@
-"""主 Agent 独立编写的真实 GoH 第一阶段只读验收。"""
+"""主 Agent 独立编写的合成环境第一阶段回归。"""
 
 from __future__ import annotations
 
@@ -17,17 +17,16 @@ from goh_mm.core.gem_parser import (
     read_mod_tokens,
     replace_options_mods,
 )
-from goh_mm.core.steam_discovery import SteamDiscovery
 from goh_mm.services.catalogue_service import CatalogueService
 from goh_mm.services.config_service import ConfigService
 
 
-def _real_options(real_environment: dict[str, Any], profile: str) -> Path:
-    return Path(real_environment["docs_root"]) / "profiles" / profile / "options.set"
+def _real_options(fake_install: dict[str, Any], profile: str) -> Path:
+    return Path(fake_install["docs_root"]) / "profiles" / profile / "options.set"
 
 
-def _online_profile_id(real_environment: dict[str, Any]) -> str:
-    return next(item["id"] for item in real_environment["profiles"] if item["id"].isdigit())
+def _online_profile_id(fake_install: dict[str, Any]) -> str:
+    return next(item["id"] for item in fake_install["profiles"] if item["id"].isdigit())
 
 
 def _raw_mod_span(data: bytes) -> tuple[int, int]:
@@ -37,12 +36,12 @@ def _raw_mod_span(data: bytes) -> tuple[int, int]:
     return start, end
 
 
-def test_real_profiles_match_independent_baseline(real_environment: dict[str, Any]) -> None:
-    """真实 options 内容、CRLF 和在线/离线档案均应与独立观察记录一致。"""
-    assert "offline" in {item["id"] for item in real_environment["profiles"]}
-    assert _online_profile_id(real_environment)
-    for profile in real_environment["profiles"]:
-        data = _real_options(real_environment, profile["id"]).read_bytes()
+def test_fake_profiles_match_independent_baseline(fake_install: dict[str, Any]) -> None:
+    """合成 options 内容、CRLF 和在线/离线档案均应与独立观察记录一致。"""
+    assert "offline" in {item["id"] for item in fake_install["profiles"]}
+    assert _online_profile_id(fake_install)
+    for profile in fake_install["profiles"]:
+        data = _real_options(fake_install, profile["id"]).read_bytes()
         assert hashlib.sha256(data).hexdigest() == profile["options_sha256"]
         assert data.count(b"\n") == data.count(b"\r\n")
         document = parse_gem_bytes(data)
@@ -53,11 +52,11 @@ def test_real_profiles_match_independent_baseline(real_environment: dict[str, An
 
 
 @pytest.mark.parametrize("new_tokens", [("Super_Menu:0", "mod_3843004374"), ()])
-def test_real_online_copy_preserves_every_other_byte(
-    real_environment: dict[str, Any], tmp_path: Path, new_tokens: tuple[str, ...]
+def test_fake_online_copy_preserves_every_other_byte(
+    fake_install: dict[str, Any], tmp_path: Path, new_tokens: tuple[str, ...]
 ) -> None:
-    """修改临时副本后逐字节核验真实画质、按键与所有非 mods 区域。"""
-    original_path = _real_options(real_environment, _online_profile_id(real_environment))
+    """修改临时副本后逐字节核验模拟画质、按键与所有非 mods 区域。"""
+    original_path = _real_options(fake_install, _online_profile_id(fake_install))
     original = original_path.read_bytes()
     start, end = _raw_mod_span(original)
     expected_block = (
@@ -73,11 +72,11 @@ def test_real_online_copy_preserves_every_other_byte(
     assert original_path.read_bytes() == original
 
 
-def test_real_offline_copy_insert_clear_roundtrip(
-    real_environment: dict[str, Any], tmp_path: Path
+def test_fake_offline_copy_insert_clear_roundtrip(
+    fake_install: dict[str, Any], tmp_path: Path
 ) -> None:
     """离线档案原本无 mods 块，添加后清空必须恢复原始每一字节。"""
-    original_path = _real_options(real_environment, "offline")
+    original_path = _real_options(fake_install, "offline")
     original = original_path.read_bytes()
     assert b"\t{mods\r\n" not in original
     copy_path = tmp_path / "offline-options.set"
@@ -90,24 +89,24 @@ def test_real_offline_copy_insert_clear_roundtrip(
     assert original_path.read_bytes() == original
 
 
-def test_real_settings_version_matches_independent_header(
-    real_environment: dict[str, Any],
+def test_fake_settings_version_matches_independent_header(
+    fake_install: dict[str, Any],
 ) -> None:
     """实际 settings 版本与直接观察到的头部字段一致。"""
-    for profile in real_environment["profiles"]:
-        path = _real_options(real_environment, profile["id"]).with_name("settings.set")
+    for profile in fake_install["profiles"]:
+        path = _real_options(fake_install, profile["id"]).with_name("settings.set")
         data = path.read_bytes()
         match = re.search(rb'\{lastGameVersion\s+"([0-9.]+)"\}', data)
         assert match is not None
         assert parse_settings_game_version(data) == match.group(1).decode("ascii")
 
 
-def test_real_sav_status_anonymous_groups_are_parseable(
-    real_environment: dict[str, Any],
+def test_fake_sav_status_anonymous_groups_are_parseable(
+    fake_install: dict[str, Any],
 ) -> None:
-    """真实存档包含 mapPoints 匿名块，GEM 基座须读出根及绑定 ID。"""
-    assert real_environment["saves"], "本机必须有真实存档样本，不能以跳过代替通过。"
-    for save in real_environment["saves"]:
+    """合成存档包含 mapPoints 匿名块，GEM 基座须读出根及绑定 ID。"""
+    assert fake_install["saves"], "必须有合成存档样本，不能以跳过代替通过。"
+    for save in fake_install["saves"]:
         path = Path(save["path"])
         with zipfile.ZipFile(path) as archive:
             raw = archive.read("status")
@@ -123,20 +122,20 @@ def test_real_sav_status_anonymous_groups_are_parseable(
         assert observed_block is not None
         expected_tokens = tuple(re.findall(r'"([^"]+)"', observed_block.group(1)))
         assert tuple(item.value for item in mods[0].values) == expected_tokens
-    assert any('"super_menu:0"' in item["status_excerpt"] for item in real_environment["saves"])
+    assert any('"super_menu:0"' in item["status_excerpt"] for item in fake_install["saves"])
 
 
-def test_real_steam_discovery_and_catalogue_match_physical_sources(
-    real_environment: dict[str, Any],
+def test_fake_steam_discovery_and_catalogue_match_physical_sources(
+    fake_install: dict[str, Any],
 ) -> None:
     """注册表、库 ACF、多档案和 mod.info 扫描应符合独立读取的实际目录。"""
-    discovered = SteamDiscovery().discover()
-    game = Path(real_environment["game_root"])
-    workshop = Path(real_environment["workshop_root"])
+    discovered = fake_install["discovery"].discover()
+    game = Path(fake_install["game_root"])
+    workshop = Path(fake_install["workshop_root"])
     assert discovered.game_root.samefile(game)
     assert discovered.workshop_path.samefile(workshop)
     assert {item.profile_id for item in discovered.profiles} == {
-        item["id"] for item in real_environment["profiles"]
+        item["id"] for item in fake_install["profiles"]
     }
     newest = max(discovered.profiles, key=lambda profile: profile.options_path.stat().st_mtime)
     assert discovered.active_profile_id == newest.profile_id
@@ -170,10 +169,12 @@ def test_real_steam_discovery_and_catalogue_match_physical_sources(
             assert record.workshop_meta.size_bytes > 0
 
 
-def test_real_legacy_config_migrates_into_temporary_destination(tmp_path: Path) -> None:
-    """真实旧配置仅作读取，迁移目标限制在临时目录并保留语言与主题语义。"""
-    legacy = Path.home() / ".goh-mod-manager" / "config.json"
-    assert legacy.is_file(), "本机参考管理器配置样本缺失，不能跳过兼容验收。"
+def test_fake_legacy_config_migrates_into_temporary_destination(
+    tmp_path: Path, fake_install: dict[str, Any]
+) -> None:
+    """合成旧配置仅作读取，迁移目标限制在临时目录并保留语言与主题语义。"""
+    legacy = fake_install["legacy"]
+    assert legacy.is_file(), "独立旧配置样本缺失，不能跳过兼容验收。"
     original = legacy.read_bytes()
     raw = json.loads(original)
     service = ConfigService(tmp_path / "new-config.json")

@@ -44,6 +44,7 @@ from goh_mm.services.diagnostics_models import (
     ThirdPartyFile,
 )
 from goh_mm.ui.context import UiContext
+from goh_mm.ui.file_actions import cleanup
 from goh_mm.ui.widgets.badge import Badge
 
 _JOB_SCAN = "ui.c.diagnostics.scan"
@@ -302,7 +303,12 @@ class DiagnosticsPage(QWidget):
         top.addWidget(self.title)
         top.addStretch(1)
         top.addWidget(self.scan_button)
+        self.clean_logs_button = QPushButton()
+        self.clean_logs_button.clicked.connect(
+            lambda: cleanup(self, self.context, self._start_scan)
+        )
         top.addWidget(self.open_log_button)
+        top.addWidget(self.clean_logs_button)
         top.addWidget(self.export_button)
         top.addWidget(self.clear_cache_button)
 
@@ -1032,7 +1038,7 @@ class DiagnosticsPage(QWidget):
             self._set_job_loading(_JOB_EXPORT, False)
 
     def _confirm_clear_cache(self) -> None:
-        if self._state.process_status is not None and self._state.process_status.running:
+        if self._state.process_status is not None and self._state.process_status.blocks_writes:
             self.context.error.emit(self.context.tr("ui.c.diagnostics.cache_locked"))
             return
         box = QMessageBox(self)
@@ -1057,7 +1063,7 @@ class DiagnosticsPage(QWidget):
         def success(result: object) -> None:
             if not isinstance(result, CacheClearResult):
                 return
-            if result.cleared:
+            if result.backup_path is not None and not result.failure_reason:
                 backup = (
                     str(result.backup_path)
                     if result.backup_path is not None
@@ -1098,16 +1104,20 @@ class DiagnosticsPage(QWidget):
             self.progress.setValue(current)
 
     def _update_controls(self) -> None:
-        running = bool(self._state.process_status and self._state.process_status.running)
+        running = bool(self._state.process_status and self._state.process_status.blocks_writes)
         busy = bool(self._active_jobs)
         self.scan_button.setEnabled(not self._loading and self._profile_id is not None)
         self.export_button.setEnabled(self._report is not None and not busy)
         self.clear_cache_button.setEnabled(not running and not busy)
+        self.clean_logs_button.setEnabled(
+            not running and not busy and self._state.catalogue.docs_root is not None
+        )
         self.open_log_button.setEnabled(self._state.catalogue.docs_root is not None and not busy)
 
     def retranslate_ui(self) -> None:
         self.title.setText(self.context.tr("ui.c.diagnostics.title"))
         self.scan_button.setText(self.context.tr("ui.c.diagnostics.scan"))
+        self.clean_logs_button.setText(self.context.tr("ui.c.diagnostics.clean_logs"))
         self.open_log_button.setText(self.context.tr("ui.c.diagnostics.open_log"))
         self.export_button.setText(self.context.tr("ui.c.diagnostics.export"))
         self.clear_cache_button.setText(self.context.tr("ui.c.diagnostics.clear_cache"))

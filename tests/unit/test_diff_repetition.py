@@ -138,6 +138,7 @@ def test_large_no_unique_anchor_segments_degrade_only_to_replace(
 
 def test_shared_budget_exhaustion_marks_only_real_coarse_replaces(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """三组比较共享预算，耗尽后的高重复块显式 coarse，先前小块仍保留细粒度。"""
     index = VfsIndexService(tmp_path / "segmented.sqlite3")
@@ -166,6 +167,14 @@ def test_shared_budget_exhaustion_marks_only_real_coarse_replaces(
 
     service = ConflictService(index)
     conflict = service.analyze((refs["loser"], refs["winner"]))[0]
+    exact = service.read_diff(conflict, refs["loser"], ignore_whitespace=False)
+    for view in (exact.winner_vs_loser, exact.winner_vs_vanilla, exact.loser_vs_vanilla):
+        assert not any(h.coarse for h in view)
+        assert any(h.tag == "equal" for h in view)
+    # Keep the historical bounded fallback contract when the extension is absent.
+    import sys
+
+    monkeypatch.setitem(sys.modules, "goh_mm_native", None)
     started = time.perf_counter()
     diff = service.read_diff(conflict, refs["loser"], ignore_whitespace=False)
     assert time.perf_counter() - started < 1.0

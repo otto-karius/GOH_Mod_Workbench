@@ -294,9 +294,11 @@ def test_overwrite_creates_verified_full_backup(
     """显式覆盖前保留完整旧目录，并且只替换单个目标。"""
     game_root, backup_root, source = isolated_import_env
     target = game_root / "mods" / "safe_mod"
-    target.mkdir(parents=True)
-    (target / "sentinel").write_bytes(b"old")
-    (target / "empty_directory").mkdir()
+    old_source = source.parent / "old_source"
+    _write_mod(old_source)
+    (old_source / "sentinel").write_bytes(b"old")
+    (old_source / "empty_directory").mkdir()
+    ModImportService(game_root, backup_root, guard=_Guard()).import_mod(old_source, "safe_mod")
     other_mod = game_root / "mods" / "other"
     other_mod.mkdir()
     (other_mod / "sentinel").write_bytes(b"keep")
@@ -337,15 +339,18 @@ def test_process_start_after_old_target_isolation_restores_original(
     """旧目标隔离后游戏启动时，提交前回滚恢复完整原目标。"""
     game_root, backup_root, source = isolated_import_env
     target = game_root / "mods" / "safe_mod"
-    target.mkdir(parents=True)
-    (target / "sentinel").write_bytes(b"old")
-    guard = _Guard(fail_on_call=3)
+    old_source = source.parent / "old_source"
+    _write_mod(old_source)
+    (old_source / "sentinel").write_bytes(b"old")
+    (old_source / "empty_directory").mkdir()
+    ModImportService(game_root, backup_root, guard=_Guard()).import_mod(old_source, "safe_mod")
+    guard = _Guard(fail_on_call=4)
     service = ModImportService(game_root, backup_root, guard=guard)
 
     with pytest.raises(ProcessRunningError):
         service.import_mod(source, "safe_mod", overwrite=True)
 
-    assert guard.calls == 3
+    assert guard.calls == 4
     assert (target / "sentinel").read_bytes() == b"old"
     assert not tuple((game_root / "mods").glob(".gohmm-old-*"))
 
@@ -357,8 +362,11 @@ def test_external_target_change_during_backup_aborts_commit(
     """备份期间目标变化必须通过 SHA 状态复查拦截。"""
     game_root, backup_root, source = isolated_import_env
     target = game_root / "mods" / "safe_mod"
-    target.mkdir(parents=True)
-    (target / "sentinel").write_bytes(b"old")
+    old_source = source.parent / "old_source"
+    _write_mod(old_source)
+    (old_source / "sentinel").write_bytes(b"old")
+    (old_source / "empty_directory").mkdir()
+    ModImportService(game_root, backup_root, guard=_Guard()).import_mod(old_source, "safe_mod")
     service = ModImportService(game_root, backup_root, guard=_Guard())
     original_backup = mod_import_service.create_directory_backup
 
@@ -708,3 +716,46 @@ def test_backup_root_inside_game_mods_is_rejected(tmp_path: Path) -> None:
 
     with pytest.raises(ImportValidationError, match="备份根"):
         service.import_mod(source, "safe_mod")
+
+
+def test_unowned_target_cannot_be_adopted(isolated_import_env):
+    game, backups, source = isolated_import_env
+    dest = game / "mods" / "external"
+    _write_mod(dest)
+    service = ModImportService(game, backups, guard=_Guard())
+    with pytest.raises(ImportConflictError):
+        service.import_mod(source, "external", overwrite=True)
+    assert (dest / "mod.info").is_file()
+    assert not backups.exists()
+
+
+def test_managed_target_drift_and_reserved_patch(isolated_import_env):
+    game, backups, source = isolated_import_env
+    service = ModImportService(game, backups, guard=_Guard())
+    with pytest.raises(ImportValidationError):
+        service.import_mod(source, "zz_workbench_patch")
+    result = service.import_mod(source, "local")
+    (result.target_path / "added").write_bytes(b"user")
+    with pytest.raises(ImportStaleTargetError):
+        service.import_mod(source, "local", overwrite=True)
+    assert (result.target_path / "added").read_bytes() == b"user"
+    (source / ".workbench-patch.json").write_bytes(b"{}")
+    with pytest.raises(ImportValidationError):
+        service.import_mod(source, "other")
+
+
+def test_receipt_failure_rolls_back(isolated_import_env, monkeypatch):
+    game, backups, source = isolated_import_env
+    service = ModImportService(game, backups, guard=_Guard())
+    target = service.import_mod(source, "local").target_path
+    (source / "new").write_bytes(b"new")
+
+    def fail(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(mod_import_service, "atomic_write_json", fail)
+    with pytest.raises(OSError, match="disk full"):
+        service.import_mod(source, "local", overwrite=True)
+    assert not (target / "new").exists()
+    assert (target / "mod.info").is_file()
+    assert not tuple(target.parent.glob(".gohmm-old-*"))

@@ -38,6 +38,7 @@ from goh_mm.services.static_audit_service import (
 )
 from goh_mm.ui.context import UiContext
 from goh_mm.ui.dialogs.diff_dialog import DiffDialog
+from goh_mm.ui.file_actions import tutorial
 
 _JOB_ANALYZE = "ui.c.conflicts.analyze"
 _JOB_STATIC_AUDIT = "ui.c.conflicts.static_audit"
@@ -110,6 +111,7 @@ class ConflictsPage(QWidget):
         self.title = _named(QLabel(), "PageTitle")
         self.status = _named(QLabel(), "Muted")
         self.status.setWordWrap(True)
+        self.status.setTextFormat(Qt.TextFormat.PlainText)
         self.analyze_button = _named(QPushButton(), "AnalyzeConflictsButton")
         self.analyze_button.setProperty("primary", True)
         self.progress = _named(QProgressBar(), "ConflictsProgress")
@@ -121,6 +123,12 @@ class ConflictsPage(QWidget):
         header.addWidget(self.title)
         header.addStretch(1)
         header.addWidget(self.baseline)
+        self.patch_button = QPushButton()
+        self.patch_button.clicked.connect(self._open_patch)
+        self.patch_help = QPushButton()
+        self.patch_help.clicked.connect(lambda: tutorial(self, self.context, "patch"))
+        header.addWidget(self.patch_help)
+        header.addWidget(self.patch_button)
         header.addWidget(self.analyze_button)
 
         self.cards = {
@@ -630,6 +638,20 @@ class ConflictsPage(QWidget):
             self.status.setText(self.context.tr("ui.c.conflicts.not_analyzed"))
         elif conflict_state.status == "failed":
             self.status.setText(conflict_state.error or self.context.tr("ui.c.conflicts.failed"))
+        elif conflict_state.po_conflicts or conflict_state.po_issues:
+            text = self.context.tr(
+                "ui.c.conflicts.po_count",
+                count=len(conflict_state.po_conflicts),
+                errors=len(conflict_state.po_issues),
+            )
+            details = [
+                f"{hit.msgid!r} "
+                + " → ".join(
+                    f"{self._ref_label(loc.ref)} {loc.path}:{loc.line}" for loc in hit.locations
+                )
+                for hit in conflict_state.po_conflicts
+            ]
+            self.status.setText("\n".join([text, *details[:3], *conflict_state.po_issues[:1]]))
         else:
             self.status.clear()
 
@@ -865,6 +887,14 @@ class ConflictsPage(QWidget):
         conflict = item.data(Qt.ItemDataRole.UserRole) if item is not None else None
         return conflict if isinstance(conflict, VfsConflict) else None
 
+    def _open_patch(self) -> None:
+        from goh_mm.ui.dialogs.patch_dialog import PatchDialog
+
+        finding = self._selected_audit_finding() if self.tabs.currentIndex() == 2 else None
+        dialog = PatchDialog(self.context, self, finding=finding)
+        dialog.exec()
+        dialog.deleteLater()
+
     def _open_selected_diff(self) -> None:
         conflict = self._selected_conflict()
         if conflict is None:
@@ -984,6 +1014,8 @@ class ConflictsPage(QWidget):
     def retranslate_ui(self) -> None:
         self.title.setText(self.context.tr("ui.c.conflicts.title"))
         self.analyze_button.setText(self.context.tr("ui.c.conflicts.rebuild"))
+        self.patch_help.setText(self.context.tr("ui.c.patch.guide"))
+        self.patch_button.setText(self.context.tr("ui.c.patch.title"))
         self.cards[ConflictSeverity.CRITICAL].title.setText(
             self.context.tr("ui.c.conflicts.summary_critical")
         )

@@ -188,6 +188,10 @@ class _FakeFacade:
             ),
         )
 
+    def export_snapshot(self, snapshot_id: str, *, profile_id: str | None = None) -> Path:
+        self.calls.append(("export_snapshot", (snapshot_id, profile_id)))
+        return Path("options.set.backup")
+
     def restore_snapshot(
         self,
         snapshot_id: str,
@@ -372,3 +376,16 @@ def test_cli_launcher_prefix_is_accepted_without_reaching_argparse(capsys) -> No
     payload = json.loads(capsys.readouterr().out)
     assert exit_code == 0
     assert payload["profile_id"] == "offline"
+
+
+def test_export_full_snapshot(capsys) -> None:
+    facade = _FakeFacade()
+    assert (
+        main(
+            ["snapshots", "export", "options-123", "--profile", "offline"],
+            facade_factory=_factory(facade),
+        )
+        == 0
+    )
+    assert facade.calls == [("refresh", "offline"), ("export_snapshot", ("options-123", "offline"))]
+    assert "options.set.backup" in capsys.readouterr().out

@@ -329,6 +329,8 @@ class SettingsDialog(QDialog):
         self.theme_combo.currentIndexChanged.connect(self._preview_theme)
         self.theme_label = QLabel(page)
         layout.addRow(self.theme_label, self.theme_combo)
+        self.dev_check = QCheckBox(page)
+        layout.addRow(self.dev_check)
 
         # 自定义按钮强调色
         accent_row_widget = QWidget(page)
@@ -438,12 +440,6 @@ class SettingsDialog(QDialog):
         self.snapshot_limit_label = QLabel(page)
         form.addRow(self.snapshot_limit_label, self.snapshot_limit_spin)
 
-        self.block_write_check = QCheckBox(page)
-        self.block_write_check.setObjectName("blockWriteCheck")
-        self.block_write_check.setChecked(True)
-        self.block_write_check.setEnabled(False)
-        self.block_write_check.setToolTip("")
-        form.addRow("", self.block_write_check)
         self.block_write_hint = QLabel(page)
         self.block_write_hint.setObjectName("Secondary")
         self.block_write_hint.setWordWrap(True)
@@ -616,12 +612,12 @@ class SettingsDialog(QDialog):
                 self._set_combo_data(self.language_combo, config.ui.language)
             with QSignalBlocker(self.theme_combo):
                 self._set_combo_data(self.theme_combo, config.ui.theme)
+            self.dev_check.setChecked(config.ui.show_developer_tools)
             with QSignalBlocker(self.launch_mode_combo):
                 self._set_combo_data(self.launch_mode_combo, config.launcher.mode)
             self.no_mods_check.setChecked(config.launcher.safe_no_mods)
             self.safe_check.setChecked(config.launcher.safe_reset_cfg)
             self.snapshot_limit_spin.setValue(config.safety.max_snapshots_per_profile)
-            self.block_write_check.setChecked(True)
             self.auto_check_update_check.setChecked(config.update.auto_check_on_startup)
             self._ignored_version = config.update.ignored_version
             self.game_path_edit.setText(
@@ -725,6 +721,7 @@ class SettingsDialog(QDialog):
         self._refresh_appearance_controls()
         self.language_combo.setItemText(0, tr("ui.d.settings.language_zh"))
         self.language_combo.setItemText(1, tr("ui.d.settings.language_en"))
+        self.dev_check.setText(tr("ui.dev.title"))
         self.theme_combo.setItemText(0, tr("ui.d.settings.theme_dark"))
         self.theme_combo.setItemText(1, tr("ui.d.settings.theme_light"))
         self.theme_combo.setItemText(2, tr("ui.d.settings.theme_system"))
@@ -734,12 +731,10 @@ class SettingsDialog(QDialog):
         self.snapshot_limit_label.setText(tr("ui.d.settings.snapshot_limit"))
         self.no_mods_check.setText(tr("ui.d.settings.no_mods"))
         self.safe_check.setText(tr("ui.d.settings.safe"))
-        self.block_write_check.setText(tr("ui.d.settings.block_write"))
-        self.block_write_check.setToolTip(tr("ui.d.settings.block_write_tip"))
         self.block_write_hint.setText(
             self._tr_fallback(
                 "ui.d.settings.block_write_enforced",
-                "底层进程写锁始终强制启用，防止游戏运行时写入损坏 options.set。",
+                "仅监测游戏运行状态。编辑器运行时仍会阻止写入。",
             )
         )
         self.legacy_path_edit.setPlaceholderText(tr("ui.d.settings.legacy_path"))
@@ -1027,6 +1022,7 @@ class SettingsDialog(QDialog):
         selected_opacity = self.opacity_slider.value()
         selected_blur = self.blur_slider.value()
         selected_accent = self._selected_accent_color
+        dev_mode = self.dev_check.isChecked()
         selected_theme = str(self.theme_combo.currentData())
         validator = self.path_validator
         facade = self.context.facade
@@ -1059,7 +1055,7 @@ class SettingsDialog(QDialog):
         )
         safety = SafetySettings(
             max_snapshots_per_profile=self.snapshot_limit_spin.value(),
-            block_write_while_running=True,
+            block_write_while_running=False,
         )
 
         def work(_job):
@@ -1070,6 +1066,7 @@ class SettingsDialog(QDialog):
             ui = UiSettings(
                 language=str(self.language_combo.currentData()),
                 theme=selected_theme,
+                show_developer_tools=dev_mode,
                 show_thumbnails=self.state.config.ui.show_thumbnails,
                 mods_view_mode=self.state.config.ui.mods_view_mode,
                 detail_drawer_expanded=self.state.config.ui.detail_drawer_expanded,

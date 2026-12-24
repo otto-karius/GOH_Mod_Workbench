@@ -165,7 +165,9 @@
     "ui.b.mods.diag_code_warning": "解析提醒",
     "ui.b.mods.diag_code_shadowed": "同名覆盖",
     "ui.b.mods.diag_code_duplicate": "ID 重复",
-    "ui.b.mods.open_dir": "打开目录"
+    "ui.b.mods.open_dir": "打开目录",
+    "ui.b.mods.changed_manifest": "工坊 {item} 版本已变化：{old} → {new}",
+    "ui.b.mods.pending_manifest": "工坊 {item} 等待更新"
   },
   "en_US": {
     "ui.b.common.cancel": "Cancel",
@@ -333,6 +335,8 @@
     "ui.b.mods.diag_code_warning": "Parse Warning",
     "ui.b.mods.diag_code_shadowed": "Shadowed",
     "ui.b.mods.diag_code_duplicate": "Duplicate ID",
-    "ui.b.mods.open_dir": "Open Folder"
+    "ui.b.mods.open_dir": "Open Folder",
+    "ui.b.mods.changed_manifest": "Workshop {item} changed: {old} → {new}",
+    "ui.b.mods.pending_manifest": "Workshop {item} has a pending update"
   }
 }

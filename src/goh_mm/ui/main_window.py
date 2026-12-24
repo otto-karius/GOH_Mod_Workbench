@@ -459,6 +459,33 @@ class MainWindow(QMainWindow):
         self.settings_shortcut = QShortcut(QKeySequence("Ctrl+,"), self)
         self.settings_shortcut.activated.connect(self.open_settings)
 
+    def _show_developer_tools(self, enabled: bool) -> None:
+        if enabled == ("developer" in self._pages):
+            return
+        if enabled:
+            from goh_mm.ui.pages.developer_page import DeveloperPage
+
+            page = DeveloperPage(self.context, self.stack)
+            self._pages["developer"] = cast(PageProtocol, page)
+            self._page_indices["developer"] = self.stack.addWidget(page)
+            item = QListWidgetItem(
+                qta.icon("fa5s.code", color=self.context.tokens.text_secondary),
+                self.context.tr("ui.dev.title"),
+            )
+            item.setData(Qt.ItemDataRole.UserRole, "developer")
+            item.setData(Qt.ItemDataRole.UserRole + 1, "ui.dev.title")
+            item.setData(Qt.ItemDataRole.UserRole + 2, "fa5s.code")
+            self.nav.addItem(item)
+        else:
+            index = self._page_indices.pop("developer")
+            if self.nav.currentRow() == index:
+                self.nav.setCurrentRow(0)
+            self.nav.takeItem(index)
+            widget = cast(QWidget, self._pages.pop("developer"))
+            self.stack.removeWidget(widget)
+            widget.deleteLater()
+        self._sync_nav_metrics()
+
     def set_state(self, state: WorkbenchState) -> None:
         """同步冻结状态到全局控件和现有页面。"""
         if not self._geometry_restored:
@@ -467,6 +494,7 @@ class MainWindow(QMainWindow):
                 self.setGeometry(*geometry)
             self._geometry_restored = True
         config = state.config
+        self._show_developer_tools(config.ui.show_developer_tools)
         self._sync_launch_controls(config.launcher)
         self._update_version_controls(state)
         self._set_process_status(state.process_status)
@@ -717,7 +745,9 @@ class MainWindow(QMainWindow):
         running = status is not None and status.running
         if running:
             text = self.context.tr(
-                "process.running_pid",
+                "process.editor_pid"
+                if status and (status.process_name or "").lower() == "call_to_arms_ed.exe"
+                else "process.running_pid",
                 pid=status.pid if status.pid is not None else "",
             )
             severity = "critical"
@@ -734,7 +764,13 @@ class MainWindow(QMainWindow):
         style.polish(self.process_label)
         self.write_lock_banner.setVisible(running)
         if running:
-            self.write_lock_banner.setText(self.context.tr("process.write_locked"))
+            self.write_lock_banner.setText(
+                self.context.tr(
+                    "process.write_locked"
+                    if status is None or status.blocks_writes
+                    else "process.monitor"
+                )
+            )
             self.write_lock_banner.setStyleSheet(
                 "QLabel#processWriteLockBanner {"
                 f" color: {self.context.tokens.text_primary};"

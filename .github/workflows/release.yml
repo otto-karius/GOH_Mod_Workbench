@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "版本号，不带 v（例如 1.5.0），必须与源码中的版本一致"
+        description: "版本号，不带 v（例如 2.0.3），必须与源码中的版本一致"
         required: true
         type: string
 
@@ -20,7 +20,7 @@ concurrency:
 
 jobs:
   build-and-release:
-    name: Build and publish portable ZIP
+    name: Build and publish Windows packages
     runs-on: windows-latest
     timeout-minutes: 60
 
@@ -33,7 +33,7 @@ jobs:
       - name: Install uv and Python
         uses: astral-sh/setup-uv@v6
         with:
-          python-version: "3.12"
+          python-version: "3.13"
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
@@ -51,7 +51,7 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           if ($env:EVENT_NAME -eq "push") {
             if (-not $env:REF_NAME.StartsWith("v")) {
-              throw "标签必须以 v 开头，例如 v1.5.0。"
+              throw "标签必须以 v 开头，例如 v2.0.3。"
             }
             $candidate = $env:REF_NAME
           }
@@ -124,17 +124,50 @@ jobs:
         shell: pwsh
         run: uv sync --frozen --group build
 
+      - name: Native and Python gates
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $PSNativeCommandUseErrorActionPreference = $true
+          . ./scripts/release_paths.ps1
+          $env:PYO3_PYTHON = (Resolve-Path .venv/Scripts/python.exe).Path
+          $env:PATH = (& $env:PYO3_PYTHON -c "import sys; print(sys.base_prefix)") + ";" + $env:PATH
+          cargo fmt --manifest-path native/Cargo.toml --check
+          cargo clippy --manifest-path native/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path native/Cargo.toml
+          uv run --no-sync maturin develop --locked --release --features extension-module -m native/Cargo.toml
+          uv run --no-sync ruff format --check .
+          uv run --no-sync ruff check .
+          uv run --no-sync ty check src/
+          $env:QT_QPA_PLATFORM="offscreen"
+          uv run --no-sync pytest tests --ignore=tests/ui --cov=goh_mm --cov-branch --cov-report=json
+          uv run --no-sync python scripts/check_coverage.py coverage.json
+          uv run --no-sync pytest tests/ui
+          $runner = (Resolve-Path .venv/Scripts/python.exe).Path
+          $checks = New-Item -ItemType Directory "$env:RUNNER_TEMP/archive-checks"
+          Copy-Item native/archive_checks.py $checks
+          Push-Location $checks
+          try { & $runner -IB -m pytest archive_checks.py --hypothesis-show-statistics }
+          finally { Pop-Location }
+          uv run --no-sync python scripts/check_release_contract.py --verify-docs --verify-i18n
+
       - name: Build and self-test portable release
         shell: pwsh
-        run: uv run --frozen --group build python packaging/build_exe.py --portable-zip
+        run: uv run --no-sync python packaging/build_exe.py --portable-zip --inno-setup
 
       - name: Verify release archive and checksum
         shell: pwsh
         env:
           RELEASE_VERSION: ${{ steps.release.outputs.version }}
         run: |
-          uv run --frozen --group build python scripts/check_release_contract.py `
+          uv run --no-sync python scripts/check_release_contract.py `
             --version "$env:RELEASE_VERSION" --verify-artifacts
+
+      - name: Frozen CLI with FakeGoH
+        shell: pwsh
+        run: |
+          $root = New-Item -ItemType Directory -Force "../GOH_Workbench_Validation/temp"
+          uv run --no-sync python scripts/verify_packaged_release.py --bundle dist/GOH_Mod_Workbench --sandbox "$root/frozen" --evidence "$root/proof"
 
       - name: Publish GitHub Release
         shell: pwsh
@@ -150,7 +183,9 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $false
           $zip = "dist/GOH_Mod_Workbench_v$($env:RELEASE_VERSION)_Portable.zip"
           $checksum = "$zip.sha256"
-          foreach ($asset in @($zip, $checksum)) {
+          $setup = "dist/GOH_Mod_Workbench_v$($env:RELEASE_VERSION)_Setup.exe"
+          $setupHash = "$setup.sha256"
+          foreach ($asset in @($zip, $checksum, $setup, $setupHash)) {
             if (-not (Test-Path -LiteralPath $asset -PathType Leaf)) {
               throw "发布资产不存在：$asset"
             }
@@ -160,23 +195,27 @@ jobs:
           $notes = @"
           Windows x64 portable release for GOH Mod Workbench v$($env:RELEASE_VERSION).
 
-          Download both the portable ZIP and its SHA-256 file. Extract the complete folder before running the EXE.
+          Choose the installer or portable ZIP and its matching SHA-256 file. Extract the complete folder before running the EXE.
 
           Release tag: $env:RELEASE_TAG
           Source commit: $env:GITHUB_SHA
           "@
 
+          $notesFile = "docs/releases/$env:RELEASE_TAG.md"
+          if (Test-Path -LiteralPath $notesFile -PathType Leaf) {
+            $notes = (Get-Content -LiteralPath $notesFile -Raw -Encoding utf8) + [Environment]::NewLine + "Source commit: $env:GITHUB_SHA"
+          }
           & gh release view $env:RELEASE_TAG --json tagName 2>$null | Out-Null
           $releaseExists = $LASTEXITCODE -eq 0
           if ($releaseExists) {
             throw "Release $env:RELEASE_TAG 已存在。拒绝覆盖已发布资产；请发布新补丁版本，或按文档人工处理未完成的 Release。"
           }
           elseif ($env:EVENT_NAME -eq "push" -or $env:TAG_EXISTS -eq "true") {
-            & gh release create $env:RELEASE_TAG $zip $checksum `
+            & gh release create $env:RELEASE_TAG $zip $checksum $setup $setupHash `
               --verify-tag --title $title --notes $notes
           }
           else {
-            & gh release create $env:RELEASE_TAG $zip $checksum `
+            & gh release create $env:RELEASE_TAG $zip $checksum $setup $setupHash `
               --target $env:GITHUB_SHA --title $title --notes $notes
           }
           if ($LASTEXITCODE -ne 0) {

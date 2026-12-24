@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import threading
 import time
@@ -25,6 +26,23 @@ class TaskCancelled(Exception):
     """后台工作主动停止时使用的领域异常。"""
 
 
+class _JobEvent(threading.Event):
+    """A one-shot cancellation shared with Rust while the GIL is released."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        try:
+            native: Any = importlib.import_module("goh_mm_native")
+            self.token: Any = native.CancelToken()
+        except ModuleNotFoundError:
+            self.token = None
+
+    def set(self) -> None:
+        if self.token is not None:
+            self.token.cancel()
+        super().set()
+
+
 class JobContext:
     """传给后台工作的取消与节流进度接口。"""
 
@@ -37,6 +55,7 @@ class JobContext:
         throttle_seconds: float = 0.033,
     ) -> None:
         self.key = key
+        self.native_token = getattr(cancel_event, "token", None)
         self._cancel_event = cancel_event
         self._progress_emit = progress_emit
         self._throttle_seconds = throttle_seconds
@@ -210,7 +229,7 @@ class TaskManager(QObject):
                 previous.runnable.cancel_event.set()
                 previous.finished_emitted = True
             job_id = uuid.uuid4().hex
-            cancel_event = threading.Event()
+            cancel_event = _JobEvent()
             runnable = _TaskRunnable(
                 job_id,
                 normalized_key,

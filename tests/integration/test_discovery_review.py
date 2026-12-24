@@ -11,12 +11,12 @@ import pytest
 from goh_mm.core.steam_discovery import SteamDiscovery
 
 
-def test_real_version_log_fallback_finds_the_actual_header(
-    real_environment: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+def test_fake_version_log_fallback_finds_the_actual_header(
+    fake_install: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """无法读取 exe 版本时，真实日志的标准版本头仍应可用。"""
-    game = Path(real_environment["game_root"])
-    docs = Path(real_environment["docs_root"])
+    game = Path(fake_install["game_root"])
+    docs = Path(fake_install["docs_root"])
     raw = (docs / "log" / "game.log").read_bytes()
     match = re.search(rb"GATES OF HELL - v(\d+\.\d+(?:\.\d+)?)", raw)
     assert match is not None

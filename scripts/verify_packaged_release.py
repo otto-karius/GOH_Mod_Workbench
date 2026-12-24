@@ -31,21 +31,19 @@ def main() -> int:
     parser.add_argument("--sandbox", type=Path, required=True)
     parser.add_argument("--evidence", type=Path, required=True)
     args = parser.parse_args()
-    root = Path(__file__).resolve().parents[1]
-    observed = json.loads(
-        (root / "docs/evidence/real-environment.json").read_text(encoding="utf-8")
-    )
-    protected = [
-        Path(observed[key]).resolve() for key in ("game_root", "workshop_root", "docs_root")
-    ]
     sandbox, evidence, bundle = (
         args.sandbox.resolve(),
         args.evidence.resolve(),
         args.bundle.resolve(),
     )
+    allowed = Path(__file__).resolve().parents[2] / "GOH_Workbench_Validation" / "temp"
+    if not allowed.is_dir() or allowed.resolve() != allowed:
+        parser.error("须使用独立、无链接的验收临时目录。")
     for output in (sandbox, evidence):
-        if any(output == path or output.is_relative_to(path) for path in protected):
-            parser.error("成品验证输出不得位于真实 GoH 数据中。")
+        if output.parent != allowed or output.is_relative_to(bundle):
+            parser.error("输出必须是验收临时目录下的全新直接子目录，且不得位于成品内。")
+    if sandbox == evidence:
+        parser.error("证据目录与运行目录必须分开。")
     if not (bundle / "GOH_Mod_Workbench.exe").is_file():
         parser.error("必须提供含 GOH_Mod_Workbench.exe 的完整 onedir 目录。")
     if sandbox.exists() or evidence.exists():
@@ -54,7 +52,7 @@ def main() -> int:
     evidence.mkdir(parents=True)
     portable = sandbox / "portable"
     shutil.copytree(bundle, portable)
-    executable = portable / "GOH_Mod_Workbench.exe"
+    executable = portable / "GOH_Mod_Workbench_CLI.exe"
     (portable / "portable.flag").write_bytes(b"")
     paths = AppPaths.discover(app_dir=portable, create=True)
     fake_game = sandbox / "FakeGoH"
@@ -101,7 +99,7 @@ def main() -> int:
             active_profile_id="offline",
         ),
         presets=(PresetRecord(preset_name, refs),),
-        ui=replace(AppConfig.default().ui, onboarding_seen=True, developer_mode=True),
+        ui=replace(AppConfig.default().ui, onboarding_seen=True, show_developer_tools=True),
     )
     ConfigService(paths.config_file).save(config)
     commands: list[dict] = []
@@ -113,6 +111,10 @@ def main() -> int:
         "commands": commands,
     }
     environment = dict(os.environ)
+    for key in ("APPDATA", "LOCALAPPDATA", "USERPROFILE", "TEMP", "TMP", "HOME"):
+        destination = sandbox / key
+        destination.mkdir()
+        environment[key] = str(destination)
     for name in ("PYTHONUTF8", "PYTHONIOENCODING", "QT_QPA_PLATFORM", "QT_SCALE_FACTOR"):
         environment.pop(name, None)
 
@@ -170,7 +172,12 @@ def main() -> int:
         snapshot_id = snapshot["snapshot_id"]
         assert snapshot_id in cli(["snapshots", "list", "--profile", "offline"])
         cli(["snapshots", "restore", snapshot_id, "--profile", "offline"])
-        assert options.read_bytes() == original
+        expected = original.replace(b'{mods "qa_base:0"}', b'{mods\r\n\t\t"qa_base:0"\r\n\t}')
+        assert options.read_bytes() == expected
+        assert json.loads(cli(["status", "--json"]))["saved_tokens"] == ["qa_base:0"]
+        exported = Path(cli(["snapshots", "export", snapshot_id, "--profile", "offline"]).strip())
+        assert exported.is_relative_to(paths.snapshots_dir)
+        assert exported.read_bytes() == original
         cli(["unknown-command"], expected_code=2)
         # 同一冻结入口还须验证无 portable.flag 时的隔离 APPDATA 读写位置。
         normal_appdata = sandbox / "normal-appdata"
@@ -185,31 +192,14 @@ def main() -> int:
             assert normal_status["catalogue_count"] == 2
         finally:
             (portable / "portable.flag").write_bytes(b"")
-        # 最后切为真实只读配置，交由主通过 Sky 观察成品 GUI；此处绝不启动窗口或游戏。
-        real_config = replace(
-            AppConfig.default(),
-            paths=ConfigPaths(
-                game_path=protected[0],
-                workshop_path=protected[1],
-                docs_path=protected[2],
-                active_profile_id="1000000001",
-            ),
-            ui=replace(
-                AppConfig.default().ui,
-                onboarding_seen=True,
-                developer_mode=True,
-                language="zh_CN",
-                theme="tactical_dark",
-                window_geometry=(30, 30, 1380, 860),
-            ),
-        )
-        ConfigService(paths.config_file).save(real_config)
+        assert ConfigService(paths.config_file).load().paths == config.paths
         report.update(
             all_passed=True,
-            isolated_apply_restore_exact_bytes=True,
-            ready_for_native_gui=True,
+            isolated_restore_preserved_non_mod_bytes=True,
+            offline_export_exact_bytes=True,
+            fake_paths_verified=True,
             isolated_default_appdata_verified=True,
-            original_bundle_sha256=_digest(bundle / "GOH_Mod_Workbench.exe"),
+            original_bundle_sha256=_digest(bundle / executable.name),
         )
     except Exception as error:
         report["error"] = f"{type(error).__name__}: {error}"

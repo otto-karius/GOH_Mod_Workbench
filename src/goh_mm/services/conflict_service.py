@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import re
 from bisect import bisect_left
 from collections.abc import Mapping, Sequence
@@ -9,7 +10,7 @@ from dataclasses import dataclass
 from difflib import SequenceMatcher
 from itertools import combinations
 from pathlib import PurePosixPath
-from typing import Literal
+from typing import Literal, Protocol, cast
 
 from goh_mm.core.constants import VFS_SEVERITY_RULES, VFS_TEXT_PREVIEW_LIMIT, VFS_TEXT_SUFFIXES
 from goh_mm.core.exceptions import ConflictServiceError, VfsContentError
@@ -42,6 +43,45 @@ _SMALL_DIFF_CELL_LIMIT = 250_000
 _GLOBAL_DIFF_CELL_BUDGET = 600_000
 _DiffTag = Literal["equal", "replace", "delete", "insert"]
 _DiffOpcode = tuple[_DiffTag, int, int, int, int, bool]
+
+
+class _NativeDiff(Protocol):
+    def diff_three_way(
+        self, winner: list[int], loser: list[int], base: list[int]
+    ) -> list[list[tuple[_DiffTag, int, int, int, int]]]: ...
+
+
+def _compare_three(
+    winner: str | None, loser: str | None, base: str | None, ignore: bool
+) -> list[tuple[DiffHunk, ...]]:
+    texts = (winner, loser, base)
+    pairs = ((0, 1), (0, 2), (1, 2))
+    try:
+        native = cast(_NativeDiff, importlib.import_module("goh_mm_native"))
+    except ModuleNotFoundError:
+        budget = _DiffBudget()
+        return [
+            ConflictService._make_hunks(texts[i], texts[j], ignore, budget=budget) for i, j in pairs
+        ]
+    lines = [(text or "").splitlines(keepends=True) for text in texts]
+    symbols: dict[str, int] = {}
+    encoded = [
+        [
+            symbols.setdefault(" ".join(line.split()) if ignore else line, len(symbols))
+            for line in side
+        ]
+        for side in lines
+    ]
+    operations = native.diff_three_way(encoded[0], encoded[1], encoded[2])
+    return [
+        tuple(
+            DiffHunk(tag, a, b, c, d, tuple(lines[i][a:b]), tuple(lines[j][c:d]))
+            for tag, a, b, c, d in ops
+        )
+        if texts[i] is not None and texts[j] is not None
+        else ()
+        for (i, j), ops in zip(pairs, operations, strict=True)
+    ]
 
 
 class _DiffBudget:
@@ -451,31 +491,18 @@ class ConflictService:
             None,
             conflict.vfs_path,
         )
-        diff_budget = _DiffBudget()
+        wl, wb, lb = _compare_three(
+            winner_side.text, loser_side.text, vanilla_side.text, ignore_whitespace
+        )
         return VfsDiff(
             vfs_path=conflict.vfs_path,
             ignore_whitespace=ignore_whitespace,
             winner=winner_side,
             loser=loser_side,
             vanilla=vanilla_side,
-            winner_vs_loser=self._make_hunks(
-                winner_side.text,
-                loser_side.text,
-                ignore_whitespace,
-                budget=diff_budget,
-            ),
-            winner_vs_vanilla=self._make_hunks(
-                winner_side.text,
-                vanilla_side.text,
-                ignore_whitespace,
-                budget=diff_budget,
-            ),
-            loser_vs_vanilla=self._make_hunks(
-                loser_side.text,
-                vanilla_side.text,
-                ignore_whitespace,
-                budget=diff_budget,
-            ),
+            winner_vs_loser=wl,
+            winner_vs_vanilla=wb,
+            loser_vs_vanilla=lb,
         )
 
     def _load_side(

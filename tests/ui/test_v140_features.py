@@ -159,6 +159,7 @@ def test_legacy_config_with_developer_fields_loads_silently(tmp_path: Path) -> N
     cfg = app_config_from_dict(legacy_payload)
     assert cfg.ui.language == "zh_CN"
     assert not hasattr(cfg.ui, "developer_mode")
+    assert not cfg.ui.show_developer_tools
     assert not hasattr(cfg, "dev_sync_mappings")
 
     config_file = tmp_path / "config.json"

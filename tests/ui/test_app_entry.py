@@ -215,17 +215,17 @@ def test_application_icons_exist_and_ico_contains_expected_sizes() -> None:
     svg = project_root / "assets" / "icons" / "app.svg"
     ico = project_root / "assets" / "icons" / "app.ico"
     png = project_root / "assets" / "icons" / "app.png"
-    source = project_root / "assets" / "branding" / "otto_karius_1957.jpg"
+    source = project_root / "assets" / "branding" / "goh_workbench.png"
     assert svg.is_file()
     assert ico.is_file()
     assert png.is_file()
     assert source.is_file()
-    assert source.stat().st_size == 1_435_098
+    assert source.stat().st_size == 1_613_673
     assert hashlib.sha256(source.read_bytes()).hexdigest() == (
-        "99900cec64266cd7c47906fe04c7212c03036642add8c177fa95d708f21b10eb"
+        "637ad8c06b2137a66d770bf363567743f22084af2ce8925e082c1596f1b3b874"
     )
     source_reader = QImageReader(str(source))
-    assert (source_reader.size().width(), source_reader.size().height()) == (1454, 1437)
+    assert (source_reader.size().width(), source_reader.size().height()) == (1024, 1024)
     png_reader = QImageReader(str(png))
     assert (png_reader.size().width(), png_reader.size().height()) == (512, 512)
     png_image = png_reader.read()

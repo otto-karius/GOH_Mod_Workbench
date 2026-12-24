@@ -476,3 +476,101 @@ def test_mount_log_keeps_separated_resource_and_localization_groups(
         "resource/a.pak",
         "localizations/ch.pak",
     )
+
+
+def test_numeric_dlc_and_explicit_priority(tmp_path: Path) -> None:
+    root = tmp_path / "game"
+    for name in ["_dlc10.pak", "_DLC2.pak", "base.pak"]:
+        _write_zip(root / "resource" / name, {"set/item": name.encode()})
+    service = VfsIndexService(tmp_path / "dlc.db")
+    result = service.index_vanilla(root)
+    assert result.mount_order == ("resource/base.pak", "resource/_DLC2.pak", "resource/_dlc10.pak")
+    assert service.read_bytes("vanilla", "set/item") == b"_dlc10.pak"
+    service.index_vanilla(root, mount_order=result.mount_order[::-1])
+    assert service.read_bytes("vanilla", "set/item") == b"base.pak"
+
+
+def test_increment_preserves_indexes_and_active_reader(
+    tmp_path: Path, mod_fixture: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "increment.db"
+    service = VfsIndexService(db)
+    root = tmp_path / "game"
+    _write_zip(root / "resource" / "test.pak", {"set/value.set": b"base"})
+    service.index_vanilla(root)
+    queries = []
+    connect = service._connect
+
+    def trace():
+        connection = connect()
+        connection.set_trace_callback(queries.append)
+        return connection
+
+    monkeypatch.setattr(service, "_connect", trace)
+    with closing(sqlite3.connect(db)) as reader:
+        reader.execute("BEGIN")
+        query = "SELECT sum(entry_count) FROM index_sources"
+        assert reader.execute(query).fetchone() == (1,)
+        assert service.index_mod(_record(mod_fixture)).changed
+        (mod_fixture / "resource" / "extra.txt").write_bytes(b"new")
+        assert service.index_mod(_record(mod_fixture)).changed
+        assert reader.execute(query).fetchone() == (1,)
+        reader.rollback()
+        assert reader.execute(query).fetchone()[0] > 1
+    assert any("INSERT INTO vfs_entries" in q for q in queries)
+    assert not any("DROP INDEX" in q.upper() for q in queries)
+    assert service.read_bytes("vanilla", "set/value.set") == b"base"
+
+
+def test_pages_and_compatibility_reader(tmp_path: Path) -> None:
+    root = tmp_path / "base"
+    db = tmp_path / "test.db"
+    service = VfsIndexService(db)
+    pak = root / "resource" / "test.pak"
+    names = {f"SET/{i:04}.set": str(i).encode() for i in range(2050)}
+    _write_zip(pak, names)
+    loose = root / "resource" / "set" / "0001.set"
+    loose.parent.mkdir()
+    loose.write_bytes(b"override")
+    progress = []
+    info = service.index_vanilla(root, progress=lambda i, n: progress.append((i, n)))
+    assert info.entry_count == 2050
+    assert progress[-1] == (2, 2)
+    assert service.read_bytes("vanilla", "set/0001.set") == b"override"
+    assert service.read_bytes("vanilla", "set/1024.set") == b"1024"
+    rows = service.entries("vanilla")
+    assert len(rows) == 2050
+    assert service.search("vanilla", "SET/", offset=1023, limit=3) == rows[1023:1026]
+    assert service.entries("vanilla", ["set/2049.set", "set/1023.set", "set/1023.set"]) == (
+        rows[1023],
+        rows[-1],
+    )
+    assert service.entries("vanilla", []) == ()
+    with closing(sqlite3.connect(db)) as c:
+        assert c.execute("SELECT count(*) FROM vfs_pages_v2").fetchone() == (3,)
+    with zipfile.ZipFile(pak, "a") as z:
+        z.comment = b"legacy"
+    assert service.index_vanilla(root).changed
+    assert service.entries("vanilla") == rows
+    with closing(sqlite3.connect(db)) as c:
+        assert c.execute("SELECT count(*) FROM vfs_pages_v2").fetchone() == (0,)
+
+
+def test_page_rollback_and_removal(tmp_path: Path) -> None:
+    root = tmp_path / "vanilla"
+    service = VfsIndexService(tmp_path / "index.db")
+    pak = root / "resource" / "test.pak"
+    _write_zip(pak, {"set/one": b"old"})
+    previous = service.index_vanilla(root)
+    _write_zip(pak, {"set/two": b"newer"})
+    with closing(sqlite3.connect(service.db_path)) as c:
+        c.execute(
+            "CREATE TRIGGER fail_page BEFORE INSERT ON vfs_pages_v2 "
+            "BEGIN SELECT RAISE(ABORT,'failure'); END"
+        )
+    with pytest.raises(VfsIndexError, match="failure"):
+        service.index_vanilla(root)
+    assert service.source_summary("vanilla").fingerprint == previous.fingerprint
+    assert service.paths_for_source("vanilla") == {"set/one"}
+    assert service.index_vanilla(tmp_path / "absent").removed
+    assert not service.paths_for_source("vanilla")

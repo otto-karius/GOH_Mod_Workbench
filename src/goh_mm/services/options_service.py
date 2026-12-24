@@ -5,6 +5,7 @@ from __future__ import annotations
 import heapq
 import json
 import logging
+import tempfile
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from typing import Literal, Protocol
 
 from goh_mm.core.exceptions import BackupError, DependencyCycleError, GohMMError
 from goh_mm.core.fs_utils import (
+    assert_no_link_components,
     atomic_write_bytes,
     atomic_write_json,
     create_full_backup,
@@ -295,138 +297,101 @@ def stable_topological_sort(
     return analysis.sorted_refs
 
 
-class OptionsService:
-    """所有 options.set 写入均受进程锁与写前快照保护。"""
+class OptionsAtomicWriter:
+    """Only commit a root mods replacement, after validating the protected backup."""
+
+    def __init__(self, service: OptionsService) -> None:
+        self.service = service
+
+    def apply(
+        self, tokens: Sequence[str], reason: str, source: tuple[Path, bytes] | None = None
+    ) -> OptionsWriteResult:
+        service = self.service
+        path = service.options_path
+        service.guard.ensure_stopped()
+        assert_no_link_components(path)
+        if path.name.casefold() != "options.set" or path.is_symlink() or path.stat().st_nlink != 1:
+            raise OptionsServiceError("只允许写入独立的 options.set 文件。")
+        original = path.read_bytes()
+        replacement = replace_options_mods(original, tuple(tokens))
+        changed = replacement.data != original
+        snapshot = None
+        if changed or source is not None:
+            snapshot = service._create_snapshot(reason=reason)
+            if snapshot is None or snapshot.sha256 != sha256_bytes(original):
+                raise StaleOptionsError("保护快照与读取基线不一致。")
+
+            def verify() -> None:
+                assert_no_link_components(path)
+                if path.stat().st_nlink != 1 or path.read_bytes() != original:
+                    raise StaleOptionsError("备份期间 options.set 被其他程序修改。")
+                if source is not None and service._validate_snapshot(source[0]) != source[1]:
+                    raise StaleOptionsError("待恢复快照在备份期间被修改。")
+                service.guard.ensure_stopped()
+
+            verify()
+            if changed:
+                atomic_write_bytes(path, replacement.data, before_replace=verify)
+        return OptionsWriteResult(
+            options_path=path,
+            changed=changed,
+            snapshot=snapshot,
+            normalized_tokens=replacement.normalized_tokens,
+            duplicate_tokens=replacement.duplicate_tokens,
+        )
+
+
+class SnapshotStore:
+    """工作台快照仓库。离线操作不持有游戏配置文件路径。"""
 
     def __init__(
-        self,
-        options_path: Path,
-        snapshots_root: Path,
-        *,
-        guard: WriteGuard | None = None,
-        clock: Callable[[], datetime] | None = None,
+        self, profile_id: str, snapshots_root: Path, *, guard: WriteGuard | None = None
     ) -> None:
-        self.options_path = Path(options_path)
+        from goh_mm.core.fs_utils import validate_archive_member
+
+        if len(validate_archive_member(profile_id).parts) != 1:
+            raise SnapshotValidationError("Profile ID 必须是单一目录名。")
+        self._profile_id = profile_id
         self.snapshots_root = Path(snapshots_root)
         self.guard = guard or ProcessGuard()
-        self.clock = clock or (lambda: datetime.now().astimezone())
         self._write_lock = threading.RLock()
 
     @property
     def profile_id(self) -> str:
-        """当前 options.set 的 Profile ID。"""
-        return self.options_path.parent.name
+        return self._profile_id
 
-    def read_mod_tokens(self) -> tuple[str, ...]:
-        """读取并规范化当前 mods 列表。"""
-        document = parse_gem_bytes(self.options_path.read_bytes())
-        tokens, _ = read_mod_tokens(document)
-        return tokens
-
-    def read_duplicate_tokens(self) -> tuple[str, ...]:
-        """返回读取时被折叠的重复 Mod 条目。"""
-        document = parse_gem_bytes(self.options_path.read_bytes())
-        _, duplicates = read_mod_tokens(document)
-        return duplicates
-
-    def write_mod_tokens(
-        self,
-        tokens: Sequence[str],
-        *,
-        reason: str = "应用 options.set 前自动备份",
-    ) -> OptionsWriteResult:
-        """在进程锁与写前快照保护下仅替换根 mods 块。"""
+    def export_snapshot(self, snapshot_id: str) -> Path:
+        """导出经校验的完整原始字节到独立目录，禁止传入任意输出路径。"""
         with self._write_lock:
             self.guard.ensure_stopped()
-            original = self.options_path.read_bytes()
-            replacement = replace_options_mods(original, tuple(tokens), newline=b"\r\n")
-            if replacement.data == original:
-                return OptionsWriteResult(
-                    options_path=self.options_path,
-                    changed=False,
-                    snapshot=None,
-                    normalized_tokens=replacement.normalized_tokens,
-                    duplicate_tokens=replacement.duplicate_tokens,
-                )
-            snapshot = self._create_snapshot(reason=reason)
+            matches = [item for item in self.list_snapshots() if item.snapshot_id == snapshot_id]
+            if len(matches) != 1:
+                raise SnapshotValidationError("快照 ID 不存在或存在歧义。")
+            data = self._validate_snapshot(matches[0].path)
+            folder = self.snapshots_root / "offline-exports"
+            if (
+                folder.is_symlink()
+                or folder.is_junction()
+                or folder.resolve().parent != self.snapshots_root.resolve()
+            ):
+                raise SnapshotValidationError("离线目录不可重定向。")
             self.guard.ensure_stopped()
-            if self.options_path.read_bytes() != original:
-                raise StaleOptionsError(
-                    "备份期间 options.set 被其他程序修改，已拒绝用过期内容覆盖。"
-                )
-            self.guard.ensure_stopped()
-            atomic_write_bytes(self.options_path, replacement.data)
-            logger.info(
-                "已更新 options.set：%s（mods=%d, snapshot=%s）",
-                self.options_path,
-                len(replacement.normalized_tokens),
-                snapshot.snapshot_id if snapshot is not None else "none",
-            )
-            return OptionsWriteResult(
-                options_path=self.options_path,
-                changed=True,
-                snapshot=snapshot,
-                normalized_tokens=replacement.normalized_tokens,
-                duplicate_tokens=replacement.duplicate_tokens,
-            )
-
-    def restore_snapshot(
-        self,
-        snapshot_path: Path,
-        *,
-        reason: str = "恢复 options.set 前保护备份",
-    ) -> OptionsRestoreResult:
-        """恢复完整快照，并先为当前文件创建保护快照。"""
-        source = Path(snapshot_path)
-        with self._write_lock:
-            self.guard.ensure_stopped()
-            restored_bytes = self._validate_snapshot(source)
-            original = self.options_path.read_bytes()
-            protection = self._create_snapshot(reason=reason)
-            self.guard.ensure_stopped()
-            if self.options_path.read_bytes() != original:
-                raise StaleOptionsError(
-                    "备份期间 options.set 被其他程序修改，已拒绝用旧恢复流程覆盖。"
-                )
-            if source.read_bytes() != restored_bytes:
-                raise StaleOptionsError("待恢复快照在保护备份期间被修改，已拒绝恢复。")
-            self.guard.ensure_stopped()
-            atomic_write_bytes(self.options_path, restored_bytes)
-            return OptionsRestoreResult(
-                options_path=self.options_path,
-                restored_from=source,
-                protection_snapshot=protection,
-            )
-
-    def create_snapshot(
-        self,
-        *,
-        reason: str = "手动快照",
-        notes: str = "",
-    ) -> OptionsSnapshot | None:
-        """用户主动创建带可选备注的快照。"""
-        if not isinstance(notes, str):
-            raise OptionsServiceError("快照备注必须是字符串。")
-        with self._write_lock:
-            return self._create_snapshot(reason=reason, notes=notes)
-
-    def create_manual_snapshot(
-        self,
-        *,
-        reason: str = "手动快照",
-        notes: str = "",
-    ) -> OptionsSnapshot | None:
-        """兼容既有调用名的主动快照入口。"""
-        return self.create_snapshot(reason=reason, notes=notes)
+            folder.mkdir(exist_ok=True)
+            target = Path(tempfile.mkdtemp(dir=folder, prefix="export-")) / "options.set.backup"
+            atomic_write_bytes(target, data, before_replace=self.guard.ensure_stopped)
+            return target
 
     def list_snapshots(self) -> tuple[OptionsSnapshot, ...]:
         """按时间倒序列出当前 Profile 快照。"""
         profile_dir = self.snapshots_root / self.profile_id
+        assert_no_link_components(profile_dir)
         if not profile_dir.is_dir():
             return ()
         snapshots: list[OptionsSnapshot] = []
         for path in profile_dir.glob("options-*.set"):
             metadata_path = path.with_suffix(path.suffix + ".json")
+            assert_no_link_components(path)
+            assert_no_link_components(metadata_path)
             reason = ""
             created_at = datetime.fromtimestamp(path.stat().st_mtime).astimezone().isoformat()
             mod_count = 0
@@ -483,6 +448,7 @@ class OptionsService:
         if not isinstance(snapshot_id, str) or not snapshot_id:
             raise SnapshotValidationError("快照 ID 必须是非空字符串。")
         profile_dir = self.snapshots_root / self.profile_id
+        assert_no_link_components(profile_dir)
         candidates = tuple(
             path for path in profile_dir.glob("options-*.set") if path.stem == snapshot_id
         )
@@ -498,64 +464,6 @@ class OptionsService:
             duplicate_tokens=duplicate_tokens,
         )
 
-    def _create_snapshot(
-        self,
-        *,
-        reason: str,
-        notes: str = "",
-    ) -> OptionsSnapshot | None:
-        if not isinstance(notes, str):
-            raise OptionsServiceError("快照备注必须是字符串。")
-        if not self.options_path.is_file():
-            return None
-        moment = self.clock()
-        snapshot_source = self.options_path.read_bytes()
-        try:
-            document = parse_gem_bytes(snapshot_source)
-            mod_tokens, _ = read_mod_tokens(document)
-            mod_count = len(mod_tokens)
-        except Exception:
-            mod_count = 0
-        profile_dir = self.snapshots_root / self.profile_id
-        digest = sha256_bytes(snapshot_source)
-        snapshot_path = create_full_backup(
-            self.options_path,
-            profile_dir,
-            prefix="options",
-            moment=moment,
-        )
-        if sha256_file(snapshot_path) != digest:
-            snapshot_path.unlink(missing_ok=True)
-            raise BackupError("写前备份内容与读取基线不一致，已中止操作。")
-        metadata_path = snapshot_path.with_suffix(snapshot_path.suffix + ".json")
-        try:
-            atomic_write_json(
-                metadata_path,
-                {
-                    "snapshot_id": snapshot_path.stem,
-                    "profile_id": self.profile_id,
-                    "created_at": moment.isoformat(),
-                    "reason": reason,
-                    "mod_count": mod_count,
-                    "sha256": digest,
-                    "notes": notes,
-                },
-            )
-        except Exception:
-            snapshot_path.unlink(missing_ok=True)
-            raise
-        return OptionsSnapshot(
-            snapshot_id=snapshot_path.stem,
-            path=snapshot_path,
-            metadata_path=metadata_path,
-            profile_id=self.profile_id,
-            created_at=moment.isoformat(),
-            reason=reason,
-            mod_count=mod_count,
-            sha256=digest,
-            notes=notes,
-        )
-
     def _validate_snapshot(self, source: Path) -> bytes:
         """校验快照归属、旁车元数据和 options 语法。"""
         _snapshot, restored_bytes = self._load_validated_snapshot(source)
@@ -565,6 +473,7 @@ class OptionsService:
         """完整校验一个快照，并构造可信的只读元数据。"""
         if not source.is_file():
             raise SnapshotValidationError(f"快照文件不存在：{source}")
+        assert_no_link_components(self.snapshots_root / self.profile_id)
         expected_dir = (self.snapshots_root / self.profile_id).resolve()
         try:
             source.resolve().relative_to(expected_dir)
@@ -637,6 +546,148 @@ class OptionsService:
             notes=notes_value,
         )
         return snapshot, restored_bytes
+
+
+class OptionsService(SnapshotStore):
+    """所有 options.set 写入均受进程锁与写前快照保护。"""
+
+    def __init__(
+        self,
+        options_path: Path,
+        snapshots_root: Path,
+        *,
+        guard: WriteGuard | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
+        self.on_snapshot: Callable[[str, tuple[str, ...]], None] | None = None
+        self.options_path = Path(options_path)
+        super().__init__(self.options_path.parent.name, snapshots_root, guard=guard)
+        self.clock = clock or (lambda: datetime.now().astimezone())
+
+    def read_mod_tokens(self) -> tuple[str, ...]:
+        """读取并规范化当前 mods 列表。"""
+        document = parse_gem_bytes(self.options_path.read_bytes())
+        tokens, _ = read_mod_tokens(document)
+        return tokens
+
+    def read_duplicate_tokens(self) -> tuple[str, ...]:
+        """返回读取时被折叠的重复 Mod 条目。"""
+        document = parse_gem_bytes(self.options_path.read_bytes())
+        _, duplicates = read_mod_tokens(document)
+        return duplicates
+
+    def write_mod_tokens(
+        self,
+        tokens: Sequence[str],
+        *,
+        reason: str = "应用 options.set 前自动备份",
+    ) -> OptionsWriteResult:
+        """在进程锁与写前快照保护下仅替换根 mods 块。"""
+        with self._write_lock:
+            return OptionsAtomicWriter(self).apply(tokens, reason)
+
+    def restore_snapshot(
+        self,
+        snapshot_path: Path,
+        *,
+        reason: str = "恢复 options.set 前保护备份",
+    ) -> OptionsRestoreResult:
+        """保留当前画质、按键和编码，仅恢复快照中的模组顺序。"""
+        source = Path(snapshot_path)
+        with self._write_lock:
+            self.guard.ensure_stopped()
+            data = self._validate_snapshot(source)
+            tokens, _ = read_mod_tokens(parse_gem_bytes(data))
+            result = OptionsAtomicWriter(self).apply(tokens, reason, (source, data))
+            return OptionsRestoreResult(
+                options_path=self.options_path,
+                restored_from=source,
+                protection_snapshot=result.snapshot,
+            )
+
+    def create_snapshot(
+        self,
+        *,
+        reason: str = "手动快照",
+        notes: str = "",
+    ) -> OptionsSnapshot | None:
+        """用户主动创建带可选备注的快照。"""
+        if not isinstance(notes, str):
+            raise OptionsServiceError("快照备注必须是字符串。")
+        with self._write_lock:
+            return self._create_snapshot(reason=reason, notes=notes)
+
+    def create_manual_snapshot(
+        self,
+        *,
+        reason: str = "手动快照",
+        notes: str = "",
+    ) -> OptionsSnapshot | None:
+        """兼容既有调用名的主动快照入口。"""
+        return self.create_snapshot(reason=reason, notes=notes)
+
+    def _create_snapshot(
+        self,
+        *,
+        reason: str,
+        notes: str = "",
+    ) -> OptionsSnapshot | None:
+        if not isinstance(notes, str):
+            raise OptionsServiceError("快照备注必须是字符串。")
+        if not self.options_path.is_file():
+            return None
+        moment = self.clock()
+        snapshot_source = self.options_path.read_bytes()
+        try:
+            document = parse_gem_bytes(snapshot_source)
+            mod_tokens, _ = read_mod_tokens(document)
+            mod_count = len(mod_tokens)
+        except GohMMError:
+            mod_count = 0
+            mod_tokens = ()
+        profile_dir = self.snapshots_root / self.profile_id
+        assert_no_link_components(profile_dir)
+        digest = sha256_bytes(snapshot_source)
+        self.guard.ensure_stopped()
+        snapshot_path = create_full_backup(
+            self.options_path,
+            profile_dir,
+            prefix="options",
+            moment=moment,
+        )
+        if sha256_file(snapshot_path) != digest:
+            snapshot_path.unlink(missing_ok=True)
+            raise BackupError("写前备份内容与读取基线不一致，已中止操作。")
+        metadata_path = snapshot_path.with_suffix(snapshot_path.suffix + ".json")
+        try:
+            atomic_write_json(
+                metadata_path,
+                {
+                    "snapshot_id": snapshot_path.stem,
+                    "profile_id": self.profile_id,
+                    "created_at": moment.isoformat(),
+                    "reason": reason,
+                    "mod_count": mod_count,
+                    "sha256": digest,
+                    "notes": notes,
+                },
+            )
+        except Exception:
+            snapshot_path.unlink(missing_ok=True)
+            raise
+        if self.on_snapshot:
+            self.on_snapshot(snapshot_path.stem, mod_tokens)
+        return OptionsSnapshot(
+            snapshot_id=snapshot_path.stem,
+            path=snapshot_path,
+            metadata_path=metadata_path,
+            profile_id=self.profile_id,
+            created_at=moment.isoformat(),
+            reason=reason,
+            mod_count=mod_count,
+            sha256=digest,
+            notes=notes,
+        )
 
 
 def read_game_version_from_settings(settings_data: bytes) -> str | None:

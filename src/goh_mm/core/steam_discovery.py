@@ -146,7 +146,13 @@ class SteamDiscovery:
         if game_version is None:
             game_version = self.discover_game_version(manifest.install_dir, docs_root)
         workshop_path = library_root / "steamapps" / "workshop" / "content" / STEAM_APP_ID
-        workshop_items = self.parse_workshop_metadata(library_root / "steamapps" / "workshop")
+        try:
+            workshop_items = self.parse_workshop_metadata(library_root / "steamapps" / "workshop")
+        except SteamDiscoveryError as error:
+            import logging
+
+            logging.getLogger(__name__).warning("Workshop metadata unavailable: %s", error)
+            workshop_items = ()
         normalized_language = manifest.language.casefold()
         language_directory = STEAM_LANGUAGE_TO_GAME_DIRECTORY.get(normalized_language, "default")
         return SteamDiscoveryResult(
@@ -490,6 +496,10 @@ class SteamDiscovery:
                     manifest=_clean_vdf_value(_casefold_value(installed_item, "manifest") or ""),
                     latest_manifest=_clean_vdf_value(
                         _casefold_value(detail_item, "latest_manifest") or ""
+                    ),
+                    update_requested=any(
+                        _to_int(_casefold_value(row, "NeedsUpdate")) == 1
+                        for row in (installed_item, detail_item)
                     ),
                     subscribed_by=_to_int(_casefold_value(detail_item, "subscribedby")),
                 )

@@ -131,7 +131,7 @@ class _Lexer:
     def __init__(self, text: str) -> None:
         self.text = text
         self.offsets = _byte_offsets(text)
-        self.position = 0
+        self.position = int(text.startswith("\ufeff"))
         self.line = 1
         self.column = 1
 

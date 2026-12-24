@@ -191,7 +191,7 @@ def directory_file_manifest(
                 continue
             digest = sha256_file(path)
             try:
-                metadata_after = entry.stat(follow_symlinks=False)
+                metadata_after = path.stat(follow_symlinks=False)
             except OSError as exc:
                 raise ArchiveSecurityError(f"无法复查目录成员 {path}：{exc}") from exc
             if (metadata_before.st_size, metadata_before.st_mtime_ns) != (
@@ -418,9 +418,11 @@ def materialize_backup(source: Path, destination: Path) -> tuple[FileDigest, ...
 
 def unique_quarantine_path(parent: Path, label: str) -> Path:
     """在目标父目录创建唯一且不存在的隔离路径名。"""
-    for sequence in range(10_000):
-        suffix = "" if sequence == 0 else f"_{sequence:03d}"
-        candidate = parent / f".gohmm-old-{label}-{timestamp_token()}{suffix}"
+    import secrets
+
+    # Keep quarantine names shorter than the staging and payload path on Win32.
+    for _ in range(100):
+        candidate = parent / f".gohmm-old-{secrets.token_hex(5)}"
         if not candidate.exists():
             return candidate
     raise BackupError("无法生成唯一旧目录隔离路径。")

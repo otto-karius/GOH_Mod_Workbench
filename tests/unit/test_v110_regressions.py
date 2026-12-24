@@ -89,7 +89,7 @@ def test_facade_launch_overrides_no_mods_and_safe_without_sticky_or(
             )
             return type("LaunchRes", (), {"launched": True, "command": ("call_to_arms.exe",)})()
 
-    monkeypatch.setattr("goh_mm.application.facade.LauncherService", _FakeLauncher)
+    monkeypatch.setattr("goh_mm.application.launch_share.LauncherService", _FakeLauncher)
 
     # 1. 显式传 False 必须覆盖配置中的 True
     facade.launch(no_mods=False, safe=False)

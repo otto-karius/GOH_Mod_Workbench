@@ -21,6 +21,7 @@ datas = [
     *qtawesome_datas,
 ]
 hiddenimports = [
+    'goh_mm_native',
     "PySide6.QtNetwork",
     "PySide6.QtSvg",
     *collect_submodules("py7zr"),
@@ -112,7 +113,7 @@ cli_a = Analysis(
     pathex=[str(source_root)],
     binaries=[],
     datas=[],
-    hiddenimports=[*collect_submodules("py7zr")],
+    hiddenimports=["goh_mm_native",*collect_submodules("py7zr")],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

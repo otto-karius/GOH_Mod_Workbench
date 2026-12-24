@@ -8,12 +8,13 @@ import struct
 import time
 import zipfile
 from collections import defaultdict
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from goh_mm.core.constants import VANILLA_SOURCE_KEY
+from goh_mm.core.gem_dual import Directive, directives, parse_batch
 from goh_mm.core.models import ModRecord, ModRef, VersionCompat, VfsEntry
 from goh_mm.services.catalogue_service import compare_versions, parse_version_tuple
 from goh_mm.services.vfs_index_service import VfsIndexService
@@ -26,8 +27,7 @@ MAX_SINGLE_TEXT_BYTES = 2 * 1024 * 1024
 QUICK_MAX_FILE_BYTES = 256 * 1024
 QUICK_MAX_FILES = 800
 QUICK_MAX_BYTES = 64 * 1024 * 1024
-DEEP_MAX_FILES = 3000
-DEEP_MAX_BYTES = 256 * 1024 * 1024
+_BATCH_BYTES = 2 * 1024 * 1024
 
 _SCRIPT_SUFFIXES = frozenset({".set", ".inc", ".presets", ".pattern"})
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -314,6 +314,20 @@ def _quick_priority(vfs_path: str) -> tuple[int, str]:
     return (5, lowered)
 
 
+def _batches(entries: Sequence[VfsEntry]) -> Iterator[list[VfsEntry]]:
+    chunk: list[VfsEntry] = []
+    size = 0
+    for entry in entries:
+        if chunk and (len(chunk) >= 128 or size + entry.file_size > _BATCH_BYTES):
+            yield chunk
+            chunk = []
+            size = 0
+        chunk.append(entry)
+        size += entry.file_size
+    if chunk:
+        yield chunk
+
+
 class StaticAuditService:
     """面向 GoH 模组的分层、带体积预算的只读静态检查器。"""
 
@@ -334,11 +348,7 @@ class StaticAuditService:
         started = time.perf_counter()
         catalogue = tuple(all_catalogue_records if all_catalogue_records is not None else records)
         msgfmt_available = shutil.which("msgfmt") is not None
-        budget = (
-            _ReadBudget(DEEP_MAX_FILES, DEEP_MAX_BYTES)
-            if depth == "deep"
-            else _ReadBudget(QUICK_MAX_FILES, QUICK_MAX_BYTES)
-        )
+        budget = _ReadBudget(QUICK_MAX_FILES, QUICK_MAX_BYTES)
 
         # 建立全库已知引擎标识集合用于 {require} 校验
         known_tokens: set[str] = set()
@@ -409,116 +419,153 @@ class StaticAuditService:
             # 仅针对需要读取的条目按容器分组批量读取，防止大 .pak 反复打开
             selected_entries: list[VfsEntry] = []
             for entry in candidate_entries:
-                if scanned_files + len(selected_entries) >= budget.max_files:
+                if depth == "quick" and scanned_files + len(selected_entries) >= budget.max_files:
                     budget_reached = True
                     break
-                if bytes_read + entry.file_size > budget.max_bytes and bytes_read > 0:
+                if (
+                    depth == "quick"
+                    and bytes_read + entry.file_size > budget.max_bytes
+                    and bytes_read > 0
+                ):
                     budget_reached = True
                     break
                 selected_entries.append(entry)
                 bytes_read += entry.file_size
 
-            texts_by_path = self._batch_read_entries(
-                root_path=root_path,
-                entries=selected_entries,
-                cancel_check=cancel_check,
-            )
-            if cancel_check and cancel_check():
-                cancelled = True
-                break
-            scanned_files += len(texts_by_path)
-
-            # 逐文件执行 L1 内容检查与 L2 规则审计
             units_contents: list[tuple[str, str]] = []
             inf_contents: list[tuple[str, str]] = []
-            for entry in selected_entries:
-                raw_bytes = texts_by_path.get(entry.vfs_path)
-                if raw_bytes is None:
-                    continue
-                lowered = entry.vfs_path.casefold()
+            links: set[tuple[str, str, int]] = set()
+            script_refs: dict[str, list[Directive]] = {}
+            complete = True
+            for chunk in _batches(selected_entries):
+                texts = self._batch_read_entries(
+                    root_path=root_path, entries=chunk, cancel_check=cancel_check
+                )
+                scripts = {
+                    key: data for key, data in texts.items() if not key.casefold().endswith(".po")
+                }
+                token = getattr(getattr(cancel_check, "__self__", None), "native_token", None)
                 try:
-                    text = raw_bytes.decode("utf-8-sig")
-                except UnicodeDecodeError as exc:
-                    findings.append(
-                        StaticAuditFinding(
-                            mod_ref=record.ref,
-                            level="critical",
-                            layer="L2",
-                            rule_id="invalid-utf8-encoding",
-                            title="脚本或本地化文件非 UTF-8 编码",
-                            vfs_path=entry.vfs_path,
-                            line_number=None,
-                            detail=(
-                                f"偏移 {exc.start} 处存在非法 UTF-8 字节，引擎可能解析乱码或失败。"
-                            ),
-                            suggestion="请使用编辑器将文件另存为无 BOM 的 UTF-8 编码。",
+                    parsed = parse_batch(list(scripts.values()), token)
+                except InterruptedError:
+                    cancelled = True
+                    break
+                trees = dict(zip(scripts, parsed, strict=True))
+                if cancel_check and cancel_check():
+                    cancelled = True
+                    break
+                scanned_files += len(texts)
+                for entry in chunk:
+                    raw_bytes = texts.get(entry.vfs_path)
+                    if raw_bytes is None:
+                        complete = False
+                        findings.append(
+                            StaticAuditFinding(
+                                record.ref,
+                                "warning",
+                                "L2",
+                                "unreadable-entry",
+                                "无法读取资源",
+                                entry.vfs_path,
+                                None,
+                                "索引条目无法安全读取。",
+                                "请刷新索引并检查文件完整性。",
+                            )
                         )
-                    )
-                    continue
-
-                if lowered.endswith(".po"):
-                    po_err = audit_po_text(text)
-                    if po_err is not None:
-                        err_line, err_msg = po_err
+                        continue
+                    lowered = entry.vfs_path.casefold()
+                    try:
+                        text = raw_bytes.decode("utf-8-sig")
+                    except UnicodeDecodeError as exc:
                         findings.append(
                             StaticAuditFinding(
                                 mod_ref=record.ref,
                                 level="critical",
                                 layer="L2",
-                                rule_id="po-format-invalid",
-                                title="PO 本地化文件格式错误",
+                                rule_id="invalid-utf8-encoding",
+                                title="脚本或本地化文件非 UTF-8 编码",
+                                vfs_path=entry.vfs_path,
+                                line_number=None,
+                                detail=(f"偏移 {exc.start} 处存在非法 UTF-8 字节。"),
+                                suggestion="请使用编辑器将文件另存为无 BOM 的 UTF-8 编码。",
+                            )
+                        )
+                        continue
+
+                    if lowered.endswith(".po"):
+                        po_err = audit_po_text(text)
+                        if po_err is not None:
+                            err_line, err_msg = po_err
+                            findings.append(
+                                StaticAuditFinding(
+                                    mod_ref=record.ref,
+                                    level="critical",
+                                    layer="L2",
+                                    rule_id="po-format-invalid",
+                                    title="PO 本地化文件格式错误",
+                                    vfs_path=entry.vfs_path,
+                                    line_number=err_line,
+                                    detail=err_msg,
+                                    suggestion=(
+                                        "修复 Header 中的转义换行"
+                                        "（使用 \\n 而非真实回车）或补全成对引号。"
+                                    ),
+                                )
+                            )
+                        continue
+
+                    # 脚本层语法校验
+                    tree, fault = trees[entry.vfs_path]
+                    refs = directives(raw_bytes, tree)
+                    script_refs[lowered] = refs
+                    syntax_err = (
+                        (fault[0], f"第 {fault[0]} 行 GEM 语法错误 ({fault[1]})") if fault else None
+                    )
+                    if syntax_err is not None:
+                        err_line, err_msg = syntax_err
+                        findings.append(
+                            StaticAuditFinding(
+                                mod_ref=record.ref,
+                                level="critical",
+                                layer="L2",
+                                rule_id="gem-syntax-unbalanced",
+                                title="GEM 脚本括号或引号不匹配",
                                 vfs_path=entry.vfs_path,
                                 line_number=err_line,
                                 detail=err_msg,
-                                suggestion=(
-                                    "修复 Header 中的转义换行"
-                                    "（使用 \\n 而非真实回车）或补全成对引号。"
-                                ),
+                                suggestion="检查对应行附近的 `{}`、`()` 与双引号闭合情况。",
                             )
                         )
-                    continue
 
-                # 脚本层语法校验
-                syntax_err = audit_gem_delimiters(text)
-                if syntax_err is not None:
-                    err_line, err_msg = syntax_err
-                    findings.append(
-                        StaticAuditFinding(
-                            mod_ref=record.ref,
-                            level="critical",
-                            layer="L2",
-                            rule_id="gem-syntax-unbalanced",
-                            title="GEM 脚本括号或引号不匹配",
-                            vfs_path=entry.vfs_path,
-                            line_number=err_line,
-                            detail=err_msg,
-                            suggestion="检查对应行附近的 `{}`、`()` 与双引号闭合情况。",
-                        )
+                    cleaned = _strip_gem_comments(text)
+                    self._audit_high_risk_overrides(
+                        record=record,
+                        vfs_path=lowered,
+                        cleaned_text=cleaned,
+                        has_vanilla=has_vanilla,
+                        findings=findings,
                     )
+                    self._audit_sixth_army(record, lowered, cleaned, findings)
+                    self._audit_includes(
+                        record, lowered, refs, combined_mod_vfs, findings, links, has_vanilla
+                    )
+                    self._audit_veterancy(record, lowered, cleaned, findings)
+                    self._audit_research(record, lowered, cleaned, findings)
 
-                cleaned = _strip_gem_comments(text)
-                self._audit_high_risk_overrides(
-                    record=record,
-                    vfs_path=lowered,
-                    cleaned_text=cleaned,
-                    has_vanilla=has_vanilla,
-                    findings=findings,
-                )
-                self._audit_sixth_army(record, lowered, cleaned, findings)
-                if has_vanilla:
-                    self._audit_includes(record, lowered, cleaned, combined_mod_vfs, findings)
-                self._audit_veterancy(record, lowered, cleaned, findings)
-                self._audit_research(record, lowered, cleaned, findings)
+                    if lowered.startswith("set/multiplayer/units/") and lowered.endswith(".set"):
+                        file_name = PurePosixPath(lowered).name
+                        if file_name.startswith("inf_") and lowered.startswith(
+                            "set/multiplayer/units/conquest/"
+                        ):
+                            inf_contents.append((lowered, cleaned))
+                        elif file_name.startswith("units_"):
+                            units_contents.append((lowered, cleaned))
 
-                if lowered.startswith("set/multiplayer/units/") and lowered.endswith(".set"):
-                    file_name = PurePosixPath(lowered).name
-                    if file_name.startswith("inf_") and lowered.startswith(
-                        "set/multiplayer/units/conquest/"
-                    ):
-                        inf_contents.append((lowered, cleaned))
-                    elif file_name.startswith("units_"):
-                        units_contents.append((lowered, cleaned))
-
+            if cancelled:
+                break
+            if depth == "deep" and summary is not None and complete:
+                self.index.replace_includes(str(record.ref), summary.fingerprint, links)
+                self._audit_graph(record, script_refs, links, vanilla_paths, findings)
             self._audit_conquest_rosters(record, inf_contents, units_contents, findings)
 
             if depth == "deep" and not cancelled:
@@ -789,37 +836,104 @@ class StaticAuditService:
     def _audit_includes(
         record: ModRecord,
         vfs_path: str,
-        cleaned_text: str,
+        refs: list[Directive],
         combined_vfs: set[str],
         findings: list[StaticAuditFinding],
+        links: set[tuple[str, str, int]],
+        has_vanilla: bool,
     ) -> None:
         reported: set[str] = set()
-        for line_no, line in enumerate(cleaned_text.splitlines(), start=1):
-            for match in _INCLUDE_RE.finditer(line):
-                raw_target = match.group(1).strip()
-                if not raw_target or "%" in raw_target:
-                    # 跳过带宏占位符的路径，避免误报
-                    continue
-                resolved = _resolve_include_vfs_path(vfs_path, raw_target)
-                if resolved in reported or resolved in combined_vfs:
-                    continue
-                reported.add(resolved)
+        for kind, raw, line in refs:
+            if kind != "include" or "%" in raw or not raw.strip():
+                continue
+            target = _resolve_include_vfs_path(vfs_path, raw)
+            links.add((vfs_path, target, line))
+            if has_vanilla and target not in combined_vfs and target not in reported:
+                reported.add(target)
                 findings.append(
                     StaticAuditFinding(
-                        mod_ref=record.ref,
-                        level="warning",
-                        layer="L2",
-                        rule_id="broken-include-target",
-                        title="include 引用的文件在 VFS 中不存在",
-                        vfs_path=vfs_path,
-                        line_number=line_no,
-                        detail=(
-                            f'第 {line_no} 行 `(include "{raw_target}")` '
-                            f"解析为 `{resolved}`，未在当前 Mod、激活 Mod 或原版资源中找到。"
-                        ),
-                        suggestion="检查路径拼写、前导 `/` 或是否缺少前置 Mod。",
+                        record.ref,
+                        "warning",
+                        "L2",
+                        "broken-include-target",
+                        "include 引用的文件在 VFS 中不存在",
+                        vfs_path,
+                        line,
+                        f"第 {line} 行引用 {raw}，解析为 {target}。",
+                        "检查相对路径与前置模组。",
                     )
                 )
+
+    def _audit_graph(
+        self,
+        record: ModRecord,
+        refs: dict[str, list[Directive]],
+        links: set[tuple[str, str, int]],
+        vanilla: frozenset[str],
+        findings: list[StaticAuditFinding],
+    ) -> None:
+        from graphlib import CycleError, TopologicalSorter
+
+        edges: dict[str, set[str]] = defaultdict(set)
+        for src, target, _ in sorted(links):
+            edges[src].add(target)
+        try:
+            TopologicalSorter(edges).prepare()
+        except CycleError as exc:
+            chain = exc.args[1][::-1]
+            findings.append(
+                StaticAuditFinding(
+                    record.ref,
+                    "warning",
+                    "L3",
+                    "include-cycle",
+                    "循环引用",
+                    chain[0],
+                    None,
+                    " → ".join(chain),
+                    "移除重复引入的脚本。",
+                )
+            )
+        candidates = [k for k in refs if k in vanilla and k.endswith((".inc", ".presets"))]
+        if not candidates:
+            return
+        base = self.index.source_summary(VANILLA_SOURCE_KEY)
+        if base is None:
+            return
+        entries = self.index.entries(VANILLA_SOURCE_KEY, candidates)
+        for batch in _batches(entries):
+            files = self._batch_read_entries(root_path=base.root_path, entries=batch)
+            for path, (tree, error) in zip(files, parse_batch(list(files.values())), strict=True):
+                if error:
+                    continue
+                before = {d.value for d in directives(files[path], tree) if d.kind == "define"}
+                if not before:
+                    continue
+                seen = set()
+                pending = [path]
+                known = set()
+                while pending:
+                    origin = pending.pop()
+                    if origin in seen:
+                        continue
+                    seen.add(origin)
+                    known.update(d.value for d in refs.get(origin, []) if d.kind == "define")
+                    pending.extend(edges.get(origin, ()))
+                missing = sorted(before - known)
+                if missing:
+                    findings.append(
+                        StaticAuditFinding(
+                            record.ref,
+                            "warning",
+                            "L3",
+                            "vanilla-define-removed",
+                            "覆盖文件缺少原版宏",
+                            path,
+                            None,
+                            "、".join(missing),
+                            "核对其他来源是否补充了这些定义。",
+                        )
+                    )
 
     @staticmethod
     def _audit_veterancy(
@@ -1124,7 +1238,7 @@ class StaticAuditService:
             if entry.vfs_path.startswith("interface/scene/squad/")
             and entry.vfs_path.endswith(".ebm")
             and entry.file_size <= 64 * 1024
-        ][:400]
+        ]
         if ebm_entries:
             ebm_bytes = self._batch_read_entries(
                 root_path=root_path,
@@ -1223,8 +1337,6 @@ class StaticAuditService:
 
 
 __all__ = [
-    "DEEP_MAX_BYTES",
-    "DEEP_MAX_FILES",
     "MAX_SINGLE_TEXT_BYTES",
     "QUICK_MAX_BYTES",
     "QUICK_MAX_FILES",

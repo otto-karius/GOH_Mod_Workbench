@@ -1367,12 +1367,10 @@ def test_diagnostics_findings_export_and_cache_result_checks(
     assert destination.is_file()
 
     cleared = facade.clear_shader_cache()
-    assert cleared.cleared is True
+    assert cleared.cleared is False
     assert cleared.backup_path is not None
     assert cleared.backup_path.is_dir()
-    assert list((isolated_goh_environment.docs_root / "shader_cache").iterdir()) == []
-
-    cache_file.parent.mkdir(parents=True)
+    assert cache_file.read_bytes() == b"cache"
     cache_file.write_bytes(b"locked")
     running_facade = WorkbenchFacade(
         _app_paths(tmp_path / "running"),
@@ -1709,3 +1707,362 @@ def facade_config_safety(paths: AppPaths, *, max_snapshots: int) -> object:
     )
     service.save(config)
     return config
+
+
+def test_unavailable_services(tmp_path, isolated_goh_environment):
+    from goh_mm.application import snapshots
+
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    for operation in (
+        f.create_snapshot,
+        f.clear_shader_cache,
+        f.run_static_audit,
+        f.discard_draft,
+        lambda: f.read_diff("missing"),
+        lambda: f.analyze_conflicts(severity="invalid"),
+        lambda: snapshots._options_service(f, "unknown"),
+    ):
+        with pytest.raises(FacadeError):
+            operation()
+    assert f._stale_conflicts(1) is f.state.conflicts
+    f.refresh()
+    f._state = replace(
+        f.state,
+        catalogue=replace(f.state.catalogue, game_root=None, docs_root=None),
+        active=replace(f.state.active, options_path=None),
+    )
+    for operation in (
+        f.rebuild_vfs,
+        f.analyze_conflicts,
+        f.diagnose_log,
+        f.scan_saves,
+        lambda: f.inspect_import(tmp_path / "missing"),
+    ):
+        with pytest.raises(FacadeError):
+            operation()
+
+
+def test_order_boundary_and_missing_preset(tmp_path, isolated_goh_environment):
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    f.refresh()
+    saved = f.state
+    ref = saved.active.draft_refs[0]
+    absent = ModRef(ModSource.LOCAL, "absent")
+    assert f.move_mod(ref, 0) is saved
+    assert f.move_mod(ref, -1) is saved
+    for op in (
+        lambda: f.move_mod(absent, -1),
+        lambda: f.reorder_draft([]),
+        lambda: f.reorder_draft_tokens([]),
+        lambda: f.export_preset_share_code("absent"),
+        lambda: f.load_preset_draft("absent"),
+        lambda: f.apply_preset("absent"),
+        lambda: f.create_shortcut("absent", tmp_path / "missing.lnk", tmp_path / "missing.exe"),
+    ):
+        with pytest.raises(FacadeError):
+            op()
+    assert f.state is saved
+    assert f.add_mod(ref) is saved
+    f.set_draft_tokens(("super_menu:0", "super_menu:0", "mod_123456789:0"))
+    entries = f.state.active.draft_entries
+    assert len(entries) == 2
+    # A damaged draft can still supply two records for the same engine token.
+    f._state = replace(f.state, active=replace(f.state.active, draft_entries=entries + entries[:1]))
+    assert "duplicate-engine-token" in {i.code for i in f.validate_active().issues}
+    with pytest.raises(FacadeError):
+        f.reorder_draft_tokens(f.state.active.draft_tokens)
+
+
+def test_audit_and_diagnostic_destinations(tmp_path, isolated_goh_environment):
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    f.refresh()
+    f.run_static_audit()
+    f.analyze_conflicts(severity="low")
+    with pytest.raises(FacadeError, match="唯一"):
+        f.read_diff("absent")
+    report = f.diagnose_log()
+    with pytest.raises(FacadeSafetyError):
+        f.export_report(report, isolated_goh_environment.options_path)
+    game = tmp_path / "steamapps" / "common" / "game"
+    game.mkdir(parents=True)
+    (game.parent.parent / "shadercache" / "400750").mkdir(parents=True)
+    f._state = replace(
+        f.state,
+        catalogue=replace(f.state.catalogue, workshop_root=None, game_root=game),
+        active=replace(f.state.active, options_path=None),
+    )
+    assert f.diagnose_log() is not None
+
+
+def test_snapshot_pruning_rejects_altered_listing(tmp_path, isolated_goh_environment):
+    from goh_mm.application import snapshots
+
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    f.refresh()
+    snap = f.create_snapshot()
+    assert snapshots._profile_options_path(f, "offline") == isolated_goh_environment.options_path
+    service = snapshots._options_service(f)
+    listing = [snap, snap]
+    service.list_snapshots = lambda: listing
+    for limit in (0, 1):
+        f._state = replace(
+            f.state,
+            config=replace(
+                f.state.config,
+                safety=replace(f.state.config.safety, max_snapshots_per_profile=limit),
+            ),
+        )
+        for bad in (tmp_path / "escape.set", snap.path.with_suffix(".ini")):
+            listing[1] = replace(snap, path=bad)
+            with pytest.raises(FacadeSafetyError):
+                snapshots._prune_snapshots(f, service)
+    snap.metadata_path.write_bytes(b"{")
+    snapshots._prune_snapshots(f, service)
+    snap.metadata_path.unlink()
+    assert not snapshots._snapshot_complete(f, snap)
+    assert snap.path.exists()
+
+
+def test_slice_compatibility_and_stale_results(tmp_path, isolated_goh_environment):
+    from goh_mm.application import developer
+
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    game, local = developer._require_import_roots(f)
+    assert local == game / "mods"
+    f.create_preset("legacy")
+    code = f.export_preset_share_code("legacy", legacy=True)
+    assert not code.startswith("GOHMW1")
+    assert f.import_preset_share_code(code).payload.entries[0].mod_id == "super_menu"
+    f.analyze_conflicts()
+    assert f._stale_conflicts(f.state.revision + 1).stale
+    f._state = replace(
+        f.state,
+        catalogue=replace(f.state.catalogue, game_root=None),
+        config=replace(f.state.config, paths=replace(f.state.config.paths, local_mods_path=local)),
+    )
+    assert developer._require_import_roots(f) == (game, local)
+
+
+def test_offline_archive_never_chooses_restore_target(tmp_path, isolated_goh_environment):
+    from goh_mm.cli.main import main
+
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    f.refresh()
+    snap = f.create_snapshot()
+    raw = snap.path.read_bytes()
+    original = isolated_goh_environment.options_path
+    original.unlink()
+    assert f.list_snapshots("offline")[0].snapshot_id == snap.snapshot_id
+    assert f.export_snapshot(snap.snapshot_id, profile_id="offline").read_bytes() == raw
+    for cmd, code in [("export", 0), ("restore", 2)]:
+        assert (
+            main(
+                ["snapshots", cmd, snap.snapshot_id, "--profile", "offline"],
+                facade_factory=lambda: f,
+            )
+            == code
+        )
+    assert not original.exists()
+
+
+def test_reject_unlisted_or_redirected_profile(tmp_path, isolated_goh_environment, monkeypatch):
+    from goh_mm.services import archive_support
+
+    f = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=_Guard(),
+        discovery=_Discovery(_discovery_result(isolated_goh_environment)),
+    )
+    f.refresh()
+    snap = f.create_snapshot()
+    original = isolated_goh_environment.options_path
+    alternate = tmp_path / "outside" / "offline" / "options.set"
+    alternate.parent.mkdir(parents=True)
+    data = b'{options {mods "keep:0"}}'
+    alternate.write_bytes(data)
+    for bad in (
+        str(alternate.parent),
+        "",
+        "..",
+        "./offline",
+        "A/B",
+        "../offline",
+        "CON",
+        "offline.",
+        "x:y",
+        "unknown",
+    ):
+        with pytest.raises(FacadeSafetyError):
+            f.restore_snapshot(snap.snapshot_id, profile_id=bad)
+    saved = f.state
+    profile = next(p for p in saved.catalogue.profiles if p.profile_id == "offline")
+    for records in [(), (profile, profile), (replace(profile, options_path=alternate),)]:
+        f._state = replace(saved, catalogue=replace(saved.catalogue, profiles=records))
+        with pytest.raises(FacadeSafetyError):
+            f.restore_snapshot(snap.snapshot_id)
+    f._state = replace(saved, active=replace(saved.active, options_path=alternate))
+    with pytest.raises(FacadeSafetyError):
+        f.restore_snapshot(snap.snapshot_id)
+    f._state = saved
+    monkeypatch.setattr(archive_support, "is_link_or_reparse", lambda path: path == original.parent)
+    with pytest.raises(FacadeSafetyError):
+        f.restore_snapshot(snap.snapshot_id)
+    assert alternate.read_bytes() == data
+    assert original.read_bytes() == snap.path.read_bytes()
+
+
+def test_store_rejects_nested_ids_and_invalid_notes(tmp_path):
+    from goh_mm.services.options_service import (
+        OptionsService,
+        OptionsServiceError,
+        SnapshotStore,
+        SnapshotValidationError,
+    )
+
+    with pytest.raises(SnapshotValidationError):
+        SnapshotStore("parent/child", tmp_path)
+    service = OptionsService(
+        tmp_path / "offline" / "options.set", tmp_path / "snapshots", guard=_Guard()
+    )
+    with pytest.raises(OptionsServiceError):
+        service.create_snapshot(notes=123)
+    assert not (tmp_path / "snapshots").exists()
+
+
+def test_install_patch_and_restore_draft(tmp_path, isolated_goh_environment):
+    from goh_mm.services.archive_support import directory_file_manifest
+    from goh_mm.services.patch_service import plan_merge, plan_po
+    from goh_mm.services.vfs_index_service import VfsIndexService
+
+    env = isolated_goh_environment
+    original_options = env.options_path.read_bytes()
+    addon = env.game_root / "mods" / "addon"
+    addon.mkdir(exist_ok=True)
+    (addon / "mod.info").write_bytes(b'{mod {name "Addon"}}')
+    for name in ("super_menu", "addon"):
+        (env.game_root / "mods" / name / "resource" / "set").mkdir(parents=True, exist_ok=True)
+        folder = env.game_root / "mods" / name / "localizations" / "en"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{name}.po").write_bytes(f'msgid "key"\nmsgstr "{name}"\n'.encode())
+        (env.game_root / "mods" / name / "resource" / "set" / "entitymanager.set").write_bytes(
+            f"{{{name}}}".encode()
+        )
+    protected = [env.game_root, env.docs_root, env.workshop_root]
+    baseline = [directory_file_manifest(p) for p in protected]
+    f = WorkbenchFacade(
+        _app_paths(tmp_path), guard=_Guard(), discovery=_Discovery(_discovery_result(env))
+    )
+    f.refresh()
+    f.set_draft_refs([ModRef(ModSource.LOCAL, key) for key in ("super_menu", "addon")])
+    old = f.state.active.draft_tokens
+    conflicts = f.analyze_conflicts()
+    index = VfsIndexService(f.app_paths.vfs_index_file)
+    item = next(x for x in conflicts.conflicts if x.vfs_path == "set/entitymanager.set")
+    merge = plan_merge(index, item)
+    po = plan_po(index, conflicts.po_conflicts[0])
+    f.update_patch(
+        [(merge, {0: "winner", 1: "winner"}), (po, {})], expected_revision=f.state.revision
+    )
+    assert f.state.active.draft_tokens == (*old, "zz_workbench_patch:0")
+    assert not f.state.active.draft_entries[-1].missing
+    assert env.options_path.read_bytes() == original_options
+    f.update_patch(None, expected_revision=f.state.revision)
+    assert f.state.active.draft_tokens == old
+    assert [directory_file_manifest(p) for p in protected] == baseline
+
+
+def test_acf_drift_cli_snapshot_and_preset(tmp_path, isolated_goh_environment, capsys):
+    import json
+
+    from goh_mm.cli.main import main
+    from goh_mm.core.exceptions import SteamDiscoveryError
+    from goh_mm.core.steam_discovery import SteamDiscovery
+
+    env = isolated_goh_environment
+    root = env.workshop_root.parent.parent
+    acf = root / "appworkshop_400750.acf"
+    discovery = _Discovery(_discovery_result(env))
+    reader = SteamDiscovery(environ={}, home=tmp_path)
+    acf.write_text('"AppWorkshop"\n{\n"broken"\n{')
+    with pytest.raises(SteamDiscoveryError):
+        reader.parse_workshop_metadata(root)
+
+    def set_version(version):
+        acf.write_text(
+            '"AppWorkshop"\n{\n"WorkshopItemsInstalled"\n{\n"3843004374"\n{\n"manifest" "'
+            + version
+            + '"\n"timeupdated" "'
+            + version
+            + '"\n"NeedsUpdate" "1"\n}\n}\n}'
+        )
+        discovery.result = replace(
+            discovery.result, workshop_items=reader.parse_workshop_metadata(root)
+        )
+
+    set_version("100")
+    env.options_path.write_bytes(b'{options {mods "mod_3843004374:0"}}')
+    f = WorkbenchFacade(_app_paths(tmp_path), guard=_Guard(), discovery=discovery)
+    f.refresh()
+    before = env.options_path.read_bytes()
+    snap = f.create_snapshot()
+    set_version("200")
+    assert main(["status", "--json"], facade_factory=lambda: f) == 0
+    change = json.loads(capsys.readouterr().out)["workshop_changes"][0]
+    assert change["baseline"] == snap.snapshot_id
+    assert change["changed"]
+    assert change["pending"]
+    assert change["manifest"] == "200"
+    f.create_preset("retain")
+    set_version("300")
+    f.refresh()
+    assert f.state.catalogue.workshop_changes[0].baseline == "preset:retain"
+    assert env.options_path.read_bytes() == before
+
+
+def test_rejected_launch_preserves_config(tmp_path, isolated_goh_environment):
+    from goh_mm.core.process_guard import ProcessGuard
+
+    opened = []
+    env = isolated_goh_environment
+    facade = WorkbenchFacade(
+        _app_paths(tmp_path),
+        guard=ProcessGuard(monitor_game=True, process_probe=lambda: [(100, "call_to_arms.exe")]),
+        discovery=_Discovery(_discovery_result(env)),
+        launcher_uri_opener=opened.append,
+        launcher_runner=lambda *a, **kw: opened.append("runner"),
+    )
+    state = facade.refresh().state
+    local = next(
+        record.ref for record in state.catalogue.records if record.ref.mod_id == "3843004374"
+    )
+    facade.create_preset("repeat", (local,))
+    before = env.options_path.read_bytes()
+    with pytest.raises(ProcessRunningError):
+        facade.launch(preset_name="repeat", mode="steam")
+    assert not opened
+
+    assert before == env.options_path.read_bytes()

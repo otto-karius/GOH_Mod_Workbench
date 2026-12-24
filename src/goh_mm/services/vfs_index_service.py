@@ -5,8 +5,9 @@ from __future__ import annotations
 import contextlib
 import gc
 import hashlib
-import io
+import importlib
 import json
+import logging
 import os
 import re
 import sqlite3
@@ -16,11 +17,12 @@ import zipfile
 from collections.abc import Callable, Generator, Iterable, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path, PurePosixPath
-from typing import IO, Literal, cast
+from typing import IO, Literal, Protocol, cast
 
 from goh_mm.core.constants import (
-    FALLBACK_LAST_ARCHIVE_NAMES,
+    DLC_ARCHIVE_PATTERN,
     VANILLA_SOURCE_KEY,
     VFS_EXPORT_LIMIT,
     VFS_ROOTS,
@@ -32,24 +34,33 @@ from goh_mm.core.exceptions import (
     VfsIndexError,
     VfsProtectedDestinationError,
 )
-from goh_mm.core.fs_utils import atomic_write_bytes, iter_decoded_lines
+from goh_mm.core.fs_utils import atomic_write_bytes
 from goh_mm.core.models import (
     IndexResult,
     IndexSourceSummary,
     ModRecord,
     VfsEntry,
 )
+from goh_mm.services.mount_log import MountLog, MountReport
 
 IndexProgress = Callable[[int, int], None]
 CancelCheck = Callable[[], bool]
 MountOrder = Sequence[str | Path]
+_Pages = tuple[int, int, list[tuple[str, str, str]]]
+
+
+class _NativeIndex(Protocol):
+    def vanilla_pages(
+        self,
+        inputs: list[tuple[Path, str, str, bool]],
+        scatter: list[tuple[str, str, int]],
+        roots: list[str],
+        cancel_token: object | None = None,
+    ) -> _Pages: ...
+
+
 _IndexRow = tuple[str, str, str, str | None, int, int]
 
-_MOUNT_PATTERN = re.compile(
-    r"Mount package\s+(?P<path>.+?)\s+with\s+\d+\s+entries",
-    re.IGNORECASE,
-)
-_MOUNT_LOG_TAIL_BYTES = 128 * 1024
 _INDEX_GC_LOCK = threading.Lock()
 _INDEX_PAGE_SIZE = 16384
 _SOURCE_INDEX_SQL = "CREATE INDEX idx_vfs_entries_source ON vfs_entries(source_key)"
@@ -64,6 +75,28 @@ class _PhysicalFile:
     member_prefix: str
     size: int
     mtime_ns: int
+
+
+def _archive_directory_digest(path: Path, size: int) -> bytes:
+    """Hash ZIP directory names and CRCs without inflating assets."""
+    # EOCD is 22 bytes plus a 16-bit comment. ZIP64 adds a locator and a record.
+    with path.open("rb") as stream:
+        offset = max(0, size - 65535 - 22 - 76)
+        stream.seek(offset)
+        tail = stream.read(65535 + 22 + 76)
+        end = tail.rfind(b"PK\x05\x06")
+        start = 0
+        if end >= 0 and end + 22 + int.from_bytes(tail[end + 20 : end + 22], "little") == len(tail):
+            length = int.from_bytes(tail[end + 12 : end + 16], "little")
+            if end >= 76 and tail[end - 20 : end - 16] == b"PK\x06\x07":
+                if tail[end - 76 : end - 72] == b"PK\x06\x06":
+                    length = int.from_bytes(tail[end - 36 : end - 28], "little")
+                    start = offset + end - 76 - length
+            else:
+                start = offset + end - length
+        # Nonstandard layout: stream the complete file and leave validation to the scanner.
+        stream.seek(max(0, start))
+        return hashlib.file_digest(stream, "sha256").digest()
 
 
 def _normalize_vfs_path(value: str) -> str:
@@ -138,6 +171,8 @@ class VfsIndexService:
     """管理一个 SQLite VFS 索引库及其增量源替换事务。"""
 
     def __init__(self, db_path: Path) -> None:
+        self._mount_log = MountLog()
+        self.last_mount_report = MountReport()
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
@@ -186,6 +221,22 @@ class VfsIndexService:
                         is_vanilla       INTEGER NOT NULL DEFAULT 0
                     );
 
+                    CREATE TABLE IF NOT EXISTS po_key_entries (
+                        source_key TEXT NOT NULL,vfs_path TEXT NOT NULL,context TEXT NOT NULL,
+                        msgid TEXT NOT NULL,line_no INTEGER NOT NULL,
+                        PRIMARY KEY(source_key,vfs_path,line_no)
+                    ) WITHOUT ROWID;
+                    CREATE INDEX IF NOT EXISTS po_key_lookup ON po_key_entries(msgid,context);
+                    CREATE TABLE IF NOT EXISTS gem_includes (
+                        source_key TEXT NOT NULL, src_vfs_path TEXT NOT NULL,
+                        target_vfs_path TEXT NOT NULL, line_no INTEGER NOT NULL,
+                        PRIMARY KEY(source_key,src_vfs_path,target_vfs_path,line_no)
+                    ) WITHOUT ROWID;
+                    CREATE TABLE IF NOT EXISTS vfs_pages_v2 (
+                        source_key TEXT NOT NULL, first_key TEXT NOT NULL,
+                        last_key TEXT NOT NULL, payload TEXT NOT NULL,
+                        PRIMARY KEY(source_key,first_key)
+                    ) WITHOUT ROWID;
                     CREATE TABLE IF NOT EXISTS vfs_entries (
                         source_key        TEXT NOT NULL,
                         vfs_path          TEXT NOT NULL,
@@ -273,6 +324,7 @@ class VfsIndexService:
         root_path: Path,
         *,
         vanilla: bool = False,
+        game_log_path: Path | None = None,
         mount_order: MountOrder | None = None,
         progress: IndexProgress | None = None,
         cancel: CancelCheck | None = None,
@@ -295,6 +347,11 @@ class VfsIndexService:
             key=lambda item: (int(Path(item.relative_path).stem), item.relative_path.casefold()),
         )
         scatter = [item for item in physical_files if item.kind == "scatter"]
+        if vanilla and mount_order is None and game_log_path is not None:
+            inventory = {item.path.as_posix().casefold(): item.relative_path for item in archives}
+            report = self._mount_log.read(game_log_path, inventory)
+            self.last_mount_report = report
+            mount_order = report.order
         ordered_archives = self._order_archives(archives, root, mount_order, vanilla)
         process_order = (*ordered_archives, *scatter, *patches)
         actual_mount_order = tuple(
@@ -330,72 +387,106 @@ class VfsIndexService:
         records: dict[str, _IndexRow] = {}
         raw_entry_count = 0
         archive_count = 0
-        for processed, physical in enumerate(process_order, start=1):
-            self._check_cancel(cancel)
-            if physical.kind in {"archive", "patch"}:
-                archive_count += 1
-                try:
-                    try:
-                        archive_stream = zipfile.ZipFile(
-                            physical.path,
-                            metadata_encoding="ascii",
+        pages = None
+        if vanilla and ordered_archives:
+            try:
+                native = cast(_NativeIndex, importlib.import_module("goh_mm_native"))
+                pages = native.vanilla_pages(
+                    [
+                        (
+                            item.path,
+                            item.relative_path,
+                            item.member_prefix,
+                            item.area == "localizations",
                         )
-                    except UnicodeDecodeError:
-                        archive_stream = zipfile.ZipFile(physical.path)
-                    with archive_stream as archive:
-                        infos = archive.infolist()
-                        raw_entry_count += len(infos)
-                        for info in infos:
-                            filename = info.filename
-                            if filename.endswith("/"):
-                                continue
-                            member = filename
-                            if "\\" in member:
-                                member = member.replace("\\", "/")
-                            if member.startswith("/"):
-                                member = member.lstrip("/")
-                            logical = member.lower()
-                            if not logical:
-                                continue
-                            if physical.kind == "patch" and logical.casefold() == ".patch":
-                                continue
-                            if logical.startswith("resource/"):
-                                logical = logical[9:]
-                            if not logical:
-                                continue
-                            if physical.area == "localizations":
-                                if not logical.startswith("localizations/"):
-                                    logical = f"localizations/{logical}"
-                            elif physical.area == "resource" and not logical.startswith(
-                                "localizations/"
-                            ):
-                                separator = logical.find("/")
-                                first_component = logical if separator < 0 else logical[:separator]
-                                if first_component not in VFS_ROOTS and physical.member_prefix:
-                                    logical = f"{physical.member_prefix}/{logical}"
-                            records[logical] = (
-                                normalized_key,
-                                logical,
-                                physical.relative_path,
-                                filename,
-                                1,
-                                info.file_size,
-                            )
-                except (OSError, zipfile.BadZipFile) as exc:
-                    raise VfsIndexError(f"索引归档失败：{physical.relative_path}：{exc}") from exc
-            else:
-                raw_entry_count += 1
-                logical = _scatter_vfs_path(physical)
-                records[logical] = (
-                    normalized_key,
-                    logical,
-                    physical.relative_path,
-                    None,
-                    0,
-                    physical.size,
+                        for item in ordered_archives
+                    ],
+                    [(_scatter_vfs_path(item), item.relative_path, item.size) for item in scatter],
+                    sorted(VFS_ROOTS),
+                    getattr(getattr(cancel, "__self__", None), "native_token", None),
                 )
+            except InterruptedError as exc:
+                raise VfsCancelledError("VFS 索引已取消，旧索引保持不变。") from exc
+            except (ImportError, AttributeError, ValueError) as error:
+                logging.getLogger(__name__).warning("VFS 使用兼容扫描器: %s", error)
+        if pages is not None:
+            raw_entry_count, entry_count, _ = pages
+            archive_count = len(ordered_archives)
             if progress is not None:
-                progress(processed, total_files)
+                progress(total_files, total_files)
+        else:
+            for processed, physical in enumerate(process_order, start=1):
+                self._check_cancel(cancel)
+                if physical.kind in {"archive", "patch"}:
+                    archive_count += 1
+                    try:
+                        try:
+                            archive_stream = zipfile.ZipFile(
+                                physical.path,
+                                metadata_encoding="ascii",
+                            )
+                        except UnicodeDecodeError:
+                            archive_stream = zipfile.ZipFile(physical.path)
+                        with archive_stream as archive:
+                            infos = archive.infolist()
+                            raw_entry_count += len(infos)
+                            for info in infos:
+                                filename = info.filename
+                                if filename.endswith("/"):
+                                    continue
+                                member = filename
+                                if "\\" in member:
+                                    member = member.replace("\\", "/")
+                                if member.startswith("/"):
+                                    member = member.lstrip("/")
+                                logical = member.lower()
+                                if not logical:
+                                    continue
+                                if physical.kind == "patch" and logical.casefold() == ".patch":
+                                    continue
+                                if logical.startswith("resource/"):
+                                    logical = logical[9:]
+                                if not logical:
+                                    continue
+                                if physical.area == "localizations":
+                                    if not logical.startswith("localizations/"):
+                                        logical = f"localizations/{logical}"
+                                elif physical.area == "resource" and not logical.startswith(
+                                    "localizations/"
+                                ):
+                                    separator = logical.find("/")
+                                    first_component = (
+                                        logical if separator < 0 else logical[:separator]
+                                    )
+                                    if first_component not in VFS_ROOTS and physical.member_prefix:
+                                        logical = f"{physical.member_prefix}/{logical}"
+                                records[logical] = (
+                                    normalized_key,
+                                    logical,
+                                    physical.relative_path,
+                                    filename,
+                                    1,
+                                    info.file_size,
+                                )
+                    except (OSError, zipfile.BadZipFile) as exc:
+                        raise VfsIndexError(
+                            f"索引归档失败：{physical.relative_path}：{exc}"
+                        ) from exc
+                else:
+                    raw_entry_count += 1
+                    logical = _scatter_vfs_path(physical)
+                    records[logical] = (
+                        normalized_key,
+                        logical,
+                        physical.relative_path,
+                        None,
+                        0,
+                        physical.size,
+                    )
+                if progress is not None:
+                    progress(processed, total_files)
+
+            entry_count = len(records)
 
         indexed_at = int(time.time())
         self._replace_source(
@@ -408,13 +499,14 @@ class VfsIndexService:
             vanilla=vanilla,
             indexed_at=indexed_at,
             records=records,
+            pages=pages,
             cancel=cancel,
         )
         return IndexResult(
             source_key=normalized_key,
             root_path=root,
             fingerprint=fingerprint,
-            entry_count=len(records),
+            entry_count=entry_count,
             archive_count=archive_count,
             raw_entry_count=raw_entry_count,
             mount_order=actual_mount_order,
@@ -436,17 +528,16 @@ class VfsIndexService:
     ) -> IndexResult:
         """索引游戏 resource/localizations，并按日志或确定性后备顺序挂载。"""
         normalized_root = Path(game_root).expanduser().resolve()
-        effective_order = mount_order
-        if effective_order is None and game_log_path is not None:
-            effective_order = self.mount_order_from_log(game_log_path, normalized_root)
-        return self.index_source(
-            VANILLA_SOURCE_KEY,
-            normalized_root,
-            vanilla=True,
-            mount_order=effective_order,
-            progress=progress,
-            cancel=cancel,
-        )
+        with _suspend_gc():
+            return self._index_source_impl(
+                VANILLA_SOURCE_KEY,
+                normalized_root,
+                vanilla=True,
+                mount_order=mount_order,
+                game_log_path=game_log_path,
+                progress=progress,
+                cancel=cancel,
+            )
 
     def index_mod(
         self,
@@ -491,10 +582,81 @@ class VfsIndexService:
             return None
         return self._summary_from_row(row)
 
+    @staticmethod
+    def _has_pages(connection: sqlite3.Connection, source_key: str) -> bool:
+        # Hold the same read snapshot for the format check and payload read.
+        connection.execute("BEGIN")
+        return (
+            connection.execute(
+                "SELECT 1 FROM vfs_pages_v2 WHERE source_key=? LIMIT 1", (source_key,)
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _page_lines(
+        connection: sqlite3.Connection, source_key: str, keys: set[str] | None = None
+    ) -> Generator[str]:
+        if keys is None:
+            rows = connection.execute(
+                "SELECT payload FROM vfs_pages_v2 WHERE source_key=? ORDER BY first_key",
+                (source_key,),
+            )
+        else:
+            connection.execute("CREATE TEMP TABLE requested_paths (vfs_path TEXT PRIMARY KEY)")
+            connection.executemany(
+                "INSERT INTO requested_paths VALUES (?)", ((key,) for key in keys)
+            )
+            rows = connection.execute(
+                """
+            SELECT payload FROM vfs_pages_v2 AS p WHERE source_key=?
+            AND EXISTS (SELECT 1 FROM requested_paths
+                         WHERE vfs_path BETWEEN p.first_key AND p.last_key)
+            ORDER BY first_key""",
+                (source_key,),
+            )
+        for row in rows:
+            for line in row[0].removesuffix("\n").split("\n"):
+                if keys is None or line.partition("\t")[0] in keys:
+                    yield line
+
+    @staticmethod
+    def _page_entry(source_key: str, line: str) -> VfsEntry:
+        path, container, member, size = line.split("\t")
+        return VfsEntry(
+            source_key=source_key,
+            vfs_path=path,
+            container_relpath=container,
+            member_name=member or None,
+            is_archive=bool(member),
+            file_size=int(size),
+        )
+
+    def replace_includes(
+        self, source_key: str, fingerprint: str, links: set[tuple[str, str, int]]
+    ) -> None:
+        """Commit only complete results for the version that was audited."""
+        with self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            current = connection.execute(
+                "SELECT fingerprint FROM index_sources WHERE source_key=?", (source_key,)
+            ).fetchone()
+            if current is None or current[0] != fingerprint:
+                raise VfsIndexError("体检期间索引已变化，请重新扫描。")
+            connection.execute("DELETE FROM gem_includes WHERE source_key=?", (source_key,))
+            connection.executemany(
+                "INSERT INTO gem_includes VALUES(?,?,?,?)", ((source_key, *edge) for edge in links)
+            )
+            connection.commit()
+
     def paths_for_source(self, source_key: str) -> frozenset[str]:
         """返回源内全部唯一逻辑路径。"""
         try:
             with self._connection() as connection:
+                if self._has_pages(connection, source_key):
+                    return frozenset(
+                        line.partition("\t")[0] for line in self._page_lines(connection, source_key)
+                    )
                 rows = connection.execute(
                     "SELECT vfs_path FROM vfs_entries WHERE source_key = ?",
                     (source_key,),
@@ -511,6 +673,12 @@ class VfsIndexService:
         """读取源内全部或指定逻辑路径记录。"""
         try:
             with self._connection() as connection:
+                if self._has_pages(connection, source_key):
+                    keys = None if paths is None else {_normalize_vfs_path(path) for path in paths}
+                    return tuple(
+                        self._page_entry(source_key, line)
+                        for line in self._page_lines(connection, source_key, keys)
+                    )
                 if paths is None:
                     rows = connection.execute(
                         "SELECT * FROM vfs_entries WHERE source_key = ? ORDER BY vfs_path",
@@ -556,6 +724,16 @@ class VfsIndexService:
         normalized_query = query.replace("\\", "/").lower()
         try:
             with self._connection() as connection:
+                if self._has_pages(connection, source_key):
+                    hits = (
+                        line
+                        for line in self._page_lines(connection, source_key)
+                        if normalized_query in line.partition("\t")[0]
+                    )
+                    return tuple(
+                        self._page_entry(source_key, line)
+                        for line in islice(hits, offset, offset + limit)
+                    )
                 rows = connection.execute(
                     """
                     SELECT * FROM vfs_entries
@@ -618,6 +796,7 @@ class VfsIndexService:
         *,
         overwrite: bool = False,
         max_bytes: int = VFS_EXPORT_LIMIT,
+        guard: Callable[[], None] | None = None,
     ) -> Path:
         """只读导出一个 VFS 条目，禁止写入任何已知索引源根。"""
         target = Path(destination)
@@ -641,7 +820,9 @@ class VfsIndexService:
             raise VfsExportError(f"导出目标已存在，未允许覆盖：{target}")
         data = self.read_bytes(source_key, vfs_path, max_bytes=max_bytes)
         try:
-            atomic_write_bytes(target, data)
+            if guard:
+                guard()
+            atomic_write_bytes(target, data, overwrite=overwrite, before_replace=guard)
         except Exception as exc:
             if isinstance(exc, VfsExportError):
                 raise
@@ -650,35 +831,15 @@ class VfsIndexService:
 
     @staticmethod
     def mount_order_from_log(game_log_path: Path, game_root: Path) -> tuple[str, ...]:
-        """从最新一段 `Mount package` 日志提取相对游戏根目录的归档顺序。"""
-        log_path = Path(game_log_path)
-        root = Path(game_root).expanduser().resolve()
-        if not log_path.is_file():
-            return ()
-        with log_path.open("rb") as stream:
-            stream.seek(0, os.SEEK_END)
-            size = stream.tell()
-            start = max(0, size - _MOUNT_LOG_TAIL_BYTES)
-            stream.seek(start)
-            header = stream.read()
-        if start > 0:
-            first_newline = header.find(b"\n")
-            header = header[first_newline + 1 :] if first_newline >= 0 else b""
-        ordered: list[str] = []
-        for line in iter_decoded_lines(io.BytesIO(header)):
-            match = _MOUNT_PATTERN.search(line)
-            if match is None:
-                continue
-            raw_path = Path(match.group("path").strip().strip('"'))
-            try:
-                relative = raw_path.resolve().relative_to(root)
-            except (OSError, ValueError):
-                continue
-            if relative.suffix.casefold() == ".pak":
-                value = relative.as_posix()
-                if value not in ordered:
-                    ordered.append(value)
-        return tuple(ordered)
+        """只返回有物理包依据的顺序，歧义时由索引服务回退。"""
+        root = Path(game_root).resolve()
+        inventory = {
+            path.as_posix().casefold(): path.relative_to(root).as_posix()
+            for folder in ("resource", "localizations")
+            for path in (root / folder).rglob("*.pak")
+            if path.is_file() and not path.is_symlink()
+        }
+        return MountLog().read(Path(game_log_path), inventory).order
 
     def _remove_source(
         self,
@@ -690,8 +851,10 @@ class VfsIndexService:
         existing = self.source_summary(source_key)
         try:
             with self._connection() as connection:
-                connection.execute("PRAGMA locking_mode = EXCLUSIVE")
-                connection.execute("BEGIN EXCLUSIVE")
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("DELETE FROM po_key_entries WHERE source_key = ?", (source_key,))
+                connection.execute("DELETE FROM gem_includes WHERE source_key = ?", (source_key,))
+                connection.execute("DELETE FROM vfs_pages_v2 WHERE source_key = ?", (source_key,))
                 connection.execute("DELETE FROM vfs_entries WHERE source_key = ?", (source_key,))
                 connection.execute("DELETE FROM index_sources WHERE source_key = ?", (source_key,))
                 connection.commit()
@@ -724,15 +887,16 @@ class VfsIndexService:
         vanilla: bool,
         indexed_at: int,
         records: dict[str, _IndexRow],
+        pages: _Pages | None = None,
         cancel: CancelCheck | None,
     ) -> None:
         self._check_cancel(cancel)
         try:
             with self._connection() as connection:
-                connection.execute("PRAGMA locking_mode = EXCLUSIVE")
                 connection.execute("BEGIN IMMEDIATE")
-                connection.execute("DROP INDEX IF EXISTS idx_vfs_entries_path")
-                connection.execute("DROP INDEX IF EXISTS idx_vfs_entries_source")
+                connection.execute("DELETE FROM po_key_entries WHERE source_key = ?", (source_key,))
+                connection.execute("DELETE FROM gem_includes WHERE source_key = ?", (source_key,))
+                connection.execute("DELETE FROM vfs_pages_v2 WHERE source_key = ?", (source_key,))
                 connection.execute("DELETE FROM vfs_entries WHERE source_key = ?", (source_key,))
                 connection.execute(
                     """
@@ -754,7 +918,7 @@ class VfsIndexService:
                         source_key,
                         str(root),
                         fingerprint,
-                        len(records),
+                        pages[1] if pages is not None else len(records),
                         indexed_at,
                         archive_count,
                         raw_entry_count,
@@ -773,8 +937,12 @@ class VfsIndexService:
                     records.values(),
                 )
                 self._check_cancel(cancel)
-                connection.execute("CREATE INDEX idx_vfs_entries_path ON vfs_entries(vfs_path)")
-                connection.execute(_SOURCE_INDEX_SQL)
+                if pages is not None:
+                    connection.executemany(
+                        "INSERT INTO vfs_pages_v2 VALUES (?,?,?,?)",
+                        ((source_key, *page) for page in pages[2]),
+                    )
+                    self._check_cancel(cancel)
                 connection.commit()
         except VfsCancelledError:
             raise
@@ -897,6 +1065,11 @@ class VfsIndexService:
             digest.update(b"\0")
             digest.update(str(file.size).encode("ascii"))
             digest.update(b"\0")
+            if file.kind in {"archive", "patch"}:
+                try:
+                    digest.update(_archive_directory_digest(file.path, file.size))
+                except OSError as exc:
+                    raise VfsIndexError(f"无法读取包目录 {file.path}：{exc}") from exc
             digest.update(str(file.mtime_ns).encode("ascii"))
             digest.update(b"\0")
         return digest.hexdigest()
@@ -947,5 +1120,6 @@ class VfsIndexService:
 
 def _fallback_archive_key(file: _PhysicalFile, vanilla: bool) -> tuple[int, str]:
     relative = PurePosixPath(file.relative_path)
-    last = int(relative.name.casefold() in FALLBACK_LAST_ARCHIVE_NAMES) if vanilla else 0
-    return last, file.relative_path.casefold()
+    match = re.fullmatch(DLC_ARCHIVE_PATTERN, relative.name.casefold()) if vanilla else None
+    rank = int(match[1]) + 1 if match else 0
+    return rank, file.relative_path.casefold()

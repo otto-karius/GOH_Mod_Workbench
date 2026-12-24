@@ -143,7 +143,7 @@ def _setup_sandbox(
 
 def test_v150_version_and_locales_have_new_keys() -> None:
     """版本号保持有效且三处一致，中英文词典包含全部新增键。"""
-    assert goh_mm.__version__ in {"1.5.0", "1.6.0"}
+    assert goh_mm.__version__ == "2.0.3"
     zh = Translator(language="zh_CN")
     en = Translator(language="en_US")
     for key in (
@@ -448,9 +448,7 @@ def test_settings_about_tab_and_enforced_block_write(
         dialog.about_desc_label.text()
         == "《战争号令：地狱之门》一站式模组管理、冲突排查与存档诊断工具。"
     )
-    assert dialog.block_write_check.isChecked() is True
-    assert dialog.block_write_check.isEnabled() is False
-    assert "强制启用" in dialog.block_write_hint.text()
+    assert "仅监测" in dialog.block_write_hint.text()
 
     context.set_language("en_US")
     assert dialog.tabs.tabText(4) == "About"

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import itertools
 import os
 import re
@@ -102,7 +101,7 @@ _COMMON_INJECTOR_NAMES = frozenset(
     }
 )
 _COMMON_INJECTOR_PREFIXES = ("reshade", "enbseries", "enb", "specialk")
-_CONFIG_SUFFIXES = frozenset({".ini", ".cfg", ".asi"})
+_CONFIG_SUFFIXES = frozenset({".asi"})
 _OFFICIAL_BINARIES_RELATIVE_PATHS = frozenset({"mss/mss64mp3.asi"})
 _WINDOWS_USER_PATH = re.compile(r"(?i)([a-z]:[\\/]+Users[\\/]+)([^\\/\s\"']+)")
 _UNIX_USER_PATH = re.compile(r"(?i)(/home/)([^/\s\"']+)")
@@ -1145,53 +1144,6 @@ def _redact_values(value: Any, *, username: str | None) -> Any:
     return value
 
 
-def _preserve_current_directory(cache_path: Path, docs_root: Path) -> Path | None:
-    """移除已确认的空目录，其他内容整体改名保留，绝不递归删除。"""
-    if not cache_path.exists():
-        return None
-    if cache_path.is_dir() and not _is_link_like(cache_path) and not any(cache_path.iterdir()):
-        cache_path.rmdir()
-        return None
-    preserved = docs_root / f".shader_cache.commit-failed-{uuid.uuid4().hex}"
-    os.rename(cache_path, preserved)
-    return preserved
-
-
-def _restore_original_directory(
-    retired_path: Path,
-    cache_path: Path,
-    docs_root: Path,
-) -> tuple[bool, tuple[Path, ...]]:
-    """优先恢复实际 retired 目录，并保留后来写入提交目录的数据。"""
-    preserved: list[Path] = []
-    try:
-        current = _preserve_current_directory(cache_path, docs_root)
-        if current is not None:
-            preserved.append(current)
-        os.rename(retired_path, cache_path)
-    except OSError:
-        return False, tuple(preserved)
-    return True, tuple(preserved)
-
-
-def _restore_verified_backup(
-    backup_path: Path,
-    cache_path: Path,
-    docs_root: Path,
-    expected: _TreeManifest,
-) -> tuple[bool, tuple[Path, ...]]:
-    preserved: list[Path] = []
-    try:
-        current = _preserve_current_directory(cache_path, docs_root)
-        if current is not None:
-            preserved.append(current)
-        shutil.copytree(backup_path, cache_path, symlinks=True)
-        restored = _cache_manifest(cache_path)
-    except (OSError, CacheSafetyError):
-        return False, tuple(preserved)
-    return restored == expected, tuple(preserved)
-
-
 def _extract_mounted_mods_from_log(lines: Sequence[str]) -> tuple[str, ...]:
     """从 game.log 最后一个启动段解析引擎实际加载/挂载的 Mod token 列表。"""
     if not lines:
@@ -1605,7 +1557,7 @@ class LogDiagnosticsService:
         guard: WriteGuard | None = None,
         progress: CacheProgress | None = None,
     ) -> CacheClearResult:
-        """完整备份并校验 shader_cache 后，以目录替换方式清空其内容。"""
+        """保留旧入口，仅离线备份并校验 shader_cache。"""
         docs = Path(docs_root).resolve(strict=True)
         cache_path = docs / "shader_cache"
         if not cache_path.exists():
@@ -1620,7 +1572,12 @@ class LogDiagnosticsService:
         if _is_link_like(cache_path) or not cache_path.is_dir():
             raise CacheSafetyError("shader_cache 必须是普通目录，且不能是链接或 reparse point。")
 
+        from goh_mm.services.archive_support import assert_no_link_components
+
+        assert_no_link_components(backup_root)
         backup_base = Path(backup_root).resolve(strict=False)
+        if backup_base.is_relative_to(docs):
+            raise CacheSafetyError("Backup must be outside game documents")
         if backup_base == cache_path or backup_base.is_relative_to(cache_path):
             raise CacheSafetyError("备份目录不能位于 shader_cache 内。")
         write_guard = guard or ProcessGuard()
@@ -1648,7 +1605,12 @@ class LogDiagnosticsService:
             backup_path = backup_base / f"shader_cache-{stamp}_{sequence:03d}"
             sequence += 1
         try:
-            shutil.copytree(cache_path, backup_path, symlinks=True)
+            stage = backup_base / f".pending-{uuid.uuid4().hex}"
+            shutil.copytree(cache_path, stage, symlinks=True)
+            write_guard.ensure_stopped()
+            if _cache_manifest(stage) != expected:
+                raise CacheSafetyError("Backup mismatch")
+            stage.rename(backup_path)
             copied = _cache_manifest(backup_path)
             if copied != expected:
                 raise CacheSafetyError("缓存备份逐文件 SHA-256 校验不一致。")
@@ -1656,8 +1618,8 @@ class LogDiagnosticsService:
             if _cache_manifest(cache_path) != expected:
                 raise CacheSafetyError("备份期间 shader_cache 被外部修改，已中止。")
         except (OSError, ProcessRunningError, CacheSafetyError) as exc:
-            if backup_path.exists():
-                shutil.rmtree(backup_path, ignore_errors=True)
+            if stage.exists():
+                shutil.rmtree(stage)
             return CacheClearResult(
                 cache_path=cache_path,
                 backup_path=None,
@@ -1668,69 +1630,13 @@ class LogDiagnosticsService:
                 failure_reason=str(exc),
             )
 
-        stage = docs / f".shader_cache.empty-{uuid.uuid4().hex}"
-        retired = docs / f".shader_cache.retired-{uuid.uuid4().hex}"
-        stage.mkdir()
-        swapped = False
-        commit_verified = False
-        preserved_paths: tuple[Path, ...] = ()
-        try:
-            os.rename(cache_path, retired)
-            swapped = True
-            os.rename(stage, cache_path)
-            write_guard.ensure_stopped()
-            if _cache_manifest(retired) != expected:
-                raise CacheSafetyError("提交期间缓存内容变化，已回滚。")
-            commit_verified = True
-            shutil.rmtree(retired)
-        except (OSError, ProcessRunningError, CacheSafetyError) as exc:
-            restored = True
-            if swapped and retired.exists() and not commit_verified:
-                restored, preserved_paths = _restore_original_directory(
-                    retired,
-                    cache_path,
-                    docs,
-                )
-            elif swapped:
-                restored, preserved_paths = _restore_verified_backup(
-                    backup_path,
-                    cache_path,
-                    docs,
-                    expected,
-                )
-            failure_reason = str(exc)
-            if not restored:
-                failure_reason = (
-                    f"{failure_reason}；自动恢复失败，原目录与恢复副本均保留供人工处理："
-                    f"retired={retired}，backup={backup_path}"
-                )
-            elif preserved_paths:
-                failure_reason = f"{failure_reason}；提交期间新生成的数据已保留到：" + "、".join(
-                    str(path) for path in preserved_paths
-                )
-            with contextlib.suppress(OSError):
-                if stage.exists():
-                    stage.rmdir()
-            return CacheClearResult(
-                cache_path=cache_path,
-                backup_path=backup_path,
-                preserved_paths=tuple(preserved_paths),
-                file_count=len(expected.files),
-                total_bytes=expected.total_bytes,
-                cleared=False,
-                failure_reason=failure_reason,
-            )
-        finally:
-            with contextlib.suppress(OSError):
-                if stage.exists():
-                    stage.rmdir()
         return CacheClearResult(
             cache_path=cache_path,
             backup_path=backup_path,
             preserved_paths=(),
             file_count=len(expected.files),
             total_bytes=expected.total_bytes,
-            cleared=True,
+            cleared=False,
         )
 
 

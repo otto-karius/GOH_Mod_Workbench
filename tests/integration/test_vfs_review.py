@@ -85,14 +85,14 @@ def test_cancelled_rebuild_preserves_the_previously_completed_index(tmp_path: Pa
     assert index.read_bytes("local::demo", "set/original.set") == b"original"
 
 
-def test_real_mount_order_keeps_resource_and_localization_mount_groups(
-    real_environment: dict[str, Any],
+def test_fake_mount_order_keeps_resource_and_localization_mount_groups(
+    fake_install: dict[str, Any],
 ) -> None:
     """STARTUP 统计行分隔的资源和本地化挂载段属于同一启动，不能丢掉资源段。"""
-    game = Path(real_environment["game_root"])
-    log = Path(real_environment["docs_root"]) / "log" / "game.log"
+    game = Path(fake_install["game_root"])
+    log = Path(fake_install["docs_root"]) / "log" / "game.log"
     expected = []
-    for filename, _count in real_environment["mount_order"]:
+    for filename, _count in fake_install["mount_order"]:
         path = Path(filename)
         if path.is_relative_to(game):
             relative = path.relative_to(game)

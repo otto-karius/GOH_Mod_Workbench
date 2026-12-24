@@ -7,10 +7,10 @@
 | 位置 | 用途 | 本项目应放什么 |
 | --- | --- | --- |
 | Git 提交 | 保存可审查、可修改的源码历史 | `src/`、`assets/`、`packaging/`、`scripts/`、测试和文档 |
-| Git tag | 给某个提交起固定版本名 | 例如 `v1.5.0`，必须与源码版本一致 |
-| GitHub Release | 给 tag 附加下载文件和发布说明 | `GOH_Mod_Workbench_v1.5.0_Portable.zip` 与其 `.sha256` |
+| Git tag | 给某个提交起固定版本名 | 例如 `v2.0.3`，必须与源码版本一致 |
+| GitHub Release | 给 tag 附加下载文件和发布说明 | `GOH_Mod_Workbench_v2.0.3_Portable.zip` 与其 `.sha256` |
 
-GitHub 自动生成的 “Source code (zip)” 是源码快照，不是可以运行的程序。用户必须下载 Release 中构建好的便携 ZIP。
+GitHub 自动生成的 “Source code (zip)” 是源码快照，不是可以运行的程序。用户可以下载便携 ZIP 或 Setup.exe，使用对应 .sha256 核验。
 
 普通 Git 提交中的单个文件超过 **100 MiB** 会被 GitHub 拒绝。GitHub 网页直接上传普通文件还有更小的限制，具体以当前上传页面和官方限制为准。**GitHub Releases 的单个资产上限为 2 GiB**，也应以 GitHub 当前官方限制为准。本项目的便携 ZIP 应上传到 Releases，而不是普通 Git 提交或 Git LFS。
 
@@ -83,7 +83,7 @@ git commit -m "Import GOH Mod Workbench source"
 如果 `git status --short` 中仍出现 `dist/`、`build/`、`data/`、`.venv/`、`.hypothesis/`、`docs/evidence/**/appdata/` 或 `pytest-of-*`，先停止，不要继续推送。可用以下命令查看哪条规则忽略了某个文件：
 
 ```powershell
-git check-ignore -v "dist/GOH_Mod_Workbench_v1.5.0_Portable.zip"
+git check-ignore -v "dist/GOH_Mod_Workbench_v2.0.3_Portable.zip"
 git check-ignore -v "docs/evidence/某个证据目录/appdata/GOHModWorkbench/vfs_index.sqlite3"
 ```
 
@@ -121,22 +121,24 @@ git push -u origin main
 - `src/goh_mm/__init__.py` 的 `__version__`
 - `packaging/build_exe.py` 的 `APP_VERSION`
 
-例如三者都改为 `1.6.0`，GitHub tag 使用 `v1.6.0`。脚本会自动拒绝版本不一致、tag 与源码不一致或产物命名不一致的情况。
+例如三者都改为 `2.0.3`，GitHub tag 使用 `v2.0.3`。脚本会自动拒绝版本不一致、tag 与源码不一致或产物命名不一致的情况。
 
 官方发布仓库：`https://github.com/otto-karius/GOH_Mod_Workbench`（应用设置页「检测更新」默认对接此仓库）。
 
 提交源码后，本地可以先运行契约预检：
 
 ```powershell
-uv run python scripts/check_release_contract.py --version 1.6.0
+uv run python scripts/check_release_contract.py --version 2.0.3
 ```
 
 ## 本机一键生成 Release 文件
 
+使用 Windows x64、Python 3.13、uv、Rust MSVC 工具链和 Inno Setup 6。请在隔离构建目录中执行。脚本会重建原生模块并重映射本地路径。发布前校验会拒绝带有 Windows 用户目录的原生模块。GitHub Actions 优先读取 docs/releases/v2.0.3.md 作为对应版本的发布说明。
+
 从项目根目录运行：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Version 1.5.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Version 2.0.3
 ```
 
 脚本会：
@@ -145,11 +147,13 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build_release.ps1 -Version 1.
 2. 复用现有 `packaging/build_exe.py --portable-zip` 完成 onedir 构建、自检、便携打包和哈希生成；
 3. 再次检查 ZIP 根目录、EXE、清单、是否混入 `data/`，以及 SHA-256 是否匹配。
 
-成功后，只需上传以下两个文件：
+成功后，只需上传以下四个文件：
 
 ```text
-dist/GOH_Mod_Workbench_v1.5.0_Portable.zip
-dist/GOH_Mod_Workbench_v1.5.0_Portable.zip.sha256
+dist/GOH_Mod_Workbench_v2.0.3_Portable.zip
+dist/GOH_Mod_Workbench_v2.0.3_Portable.zip.sha256
+dist/GOH_Mod_Workbench_v2.0.3_Setup.exe
+dist/GOH_Mod_Workbench_v2.0.3_Setup.exe.sha256
 ```
 
 如果同版本文件已经存在，脚本会停止，避免误覆盖旧发布包。确认确实是修复同一版本且可以替换本机构建时，才加 `-Force`。不要在源码已经变化后悄悄覆盖一个已经公开的版本；通常应发布新的补丁版本。
@@ -158,9 +162,9 @@ dist/GOH_Mod_Workbench_v1.5.0_Portable.zip.sha256
 
 1. 先把源码提交并推送到 GitHub。
 2. 打开仓库网页，点击右侧 **Releases**，再点击 **Draft a new release**。
-3. 在 tag 中选择或创建 `v1.5.0`，目标选择包含本次源码的 `main` 分支或对应提交。
-4. 标题填写例如 `GOH Mod Workbench v1.5.0`。
-5. 在附件区域上传 ZIP 和 `.sha256` 文件。不要上传整个 `dist` 文件夹，也不要上传 `dist/GOH_Mod_Workbench/` 构建中间目录。
+3. 在 tag 中选择或创建 `v2.0.3`，目标选择包含本次源码的 `main` 分支或对应提交。
+4. 标题填写例如 `GOH Mod Workbench v2.0.3`。
+5. 在附件区域上传 ZIP、Setup.exe 及各自的 SHA-256 校验文件。不要上传整个 `dist` 文件夹，也不要上传 `dist/GOH_Mod_Workbench/` 构建中间目录。
 6. 检查 ZIP 大小、tag 和版本完全一致，然后点击 **Publish release**。
 7. 在未登录或另一浏览器窗口打开 Release，确认两个资产都可下载。
 
@@ -175,7 +179,7 @@ dist/GOH_Mod_Workbench_v1.5.0_Portable.zip.sha256
 ```powershell
 git status --short
 git add .
-git commit -m "Release v1.5.0"
+git commit -m "Release v2.0.3"
 git push origin main
 ```
 
@@ -184,13 +188,13 @@ git push origin main
 tag 必须与源码版本一致，并带小写 `v` 前缀：
 
 ```powershell
-git tag -a v1.5.0 -m "GOH Mod Workbench v1.5.0"
-git push origin v1.5.0
+git tag -a v2.0.3 -m "GOH Mod Workbench v2.0.3"
+git push origin v2.0.3
 ```
 
 推送 `v*` tag 后，`.github/workflows/release.yml` 会在 Windows runner 上执行构建、自检、生成 SHA-256，并通过 GitHub CLI 创建 Release。不要再用 `git push --tags` 把无关或旧 tag 一起推送。
 
-打开仓库的 **Actions** 页面，选择 **Build Windows release**，可以看到每个步骤。成功后到 **Releases** 检查 `GOH_Mod_Workbench_v1.5.0_Portable.zip` 和 `.sha256`。
+打开仓库的 **Actions** 页面，选择 **Build Windows release**，可以看到每个步骤。成功后到 **Releases** 检查 `GOH_Mod_Workbench_v2.0.3_Portable.zip` 和 `.sha256`。
 
 也可以在 **Actions** 中选择该工作流，点击 **Run workflow**，输入不带 `v` 的版本号。此时工作流从所选分支或提交构建，并尝试创建 `v<版本>` Release 和 tag。运行前必须确保输入版本与源码一致。
 
@@ -223,15 +227,15 @@ git push origin v1.5.0
 
 ### 上传中断或 Release 只上传了一个文件
 
-手工发布时打开该 Release 的 **Edit** 页面，删除不完整或错误的资产，再重新上传 ZIP 和 `.sha256`。
+手工发布时打开该 Release 的 **Edit** 页面，删除不完整或错误的资产，再重新上传 ZIP、Setup.exe 及各自的 SHA-256 校验文件。
 
 自动工作流发现同名 Release 已存在时会明确失败，不会覆盖资产。若自动发布只创建了 Release 但资产不完整，先人工检查 tag 指向的提交是否仍是当前源码；确认是同一提交后，删除这个未完成的 Release，再重新运行工作流。更安全的做法是递增补丁版本重新发布，尤其是同一个 tag 已被他人下载或引用时。
 
 ### 版本或 tag 不一致
 
-检查 `pyproject.toml`、`packaging/build_exe.py`、workflow 输入、Release 标题和 tag。最安全的恢复是发布新的补丁版本，例如从 `1.5.0` 改为 `1.5.1`。如果错误 tag 尚未公开被使用，且仓库维护者确认可以删除，才考虑删除远端 tag 后重建。
+检查 `pyproject.toml`、`packaging/build_exe.py`、workflow 输入、Release 标题和 tag。最安全的恢复是发布新的补丁版本，例如从 `2.0.3` 改为 `1.5.1`。如果错误 tag 尚未公开被使用，且仓库维护者确认可以删除，才考虑删除远端 tag 后重建。
 
-若 `v1.5.0` tag 已指向另一个提交而尚未创建 Release，工作流会拒绝从当前提交发布。应先确认正确提交，再决定发布新补丁版本；不要为了绕过检查在不同提交上重复使用同一 tag。
+若 `v2.0.3` tag 已指向另一个提交而尚未创建 Release，工作流会拒绝从当前提交发布。应先确认正确提交，再决定发布新补丁版本；不要为了绕过检查在不同提交上重复使用同一 tag。
 
 ### 本地误生成了大文件
 

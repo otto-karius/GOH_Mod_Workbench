@@ -53,7 +53,7 @@ VFS_ROOTS: Final[frozenset[str]] = frozenset(
     }
 )
 VANILLA_SOURCE_KEY: Final = "vanilla"
-VFS_TEXT_PREVIEW_LIMIT: Final = 5_000_000
+VFS_TEXT_PREVIEW_LIMIT: Final = 5 * 1024 * 1024
 VFS_EXPORT_LIMIT: Final = 20 * 1024**3
 VFS_TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
     {
@@ -71,7 +71,7 @@ VFS_TEXT_SUFFIXES: Final[frozenset[str]] = frozenset(
         ".txt",
     }
 )
-FALLBACK_LAST_ARCHIVE_NAMES: Final[frozenset[str]] = frozenset({"_dlc7.pak"})
+DLC_ARCHIVE_PATTERN: Final[str] = r"_dlc([0-9]+)\.pak"
 
 DLC_BY_PACK: Final[dict[str, str]] = {
     "dlc1.pak": "1911520",
@@ -316,7 +316,9 @@ LOG_DIAGNOSTIC_RULES: Final[tuple[LogDiagnosticRule, ...]] = (
     LogDiagnosticRule(
         rule_id="third-party-binary",
         level="warning",
-        patterns=(r"binaries[\\/]x64",),
+        patterns=(
+            r"binaries[\\/]x64[\\/](?:dxgi|d3d9|d3d10|d3d11|d3d12|dinput8|reshade\w*|specialk\w*)\.dll\b",
+        ),
         title="binaries\\x64 第三方文件风险",
         detail="游戏可执行目录中的非官方文件可能干扰启动。",
         suggestion="核对 binaries\\x64 内非原版 DLL 与配置文件。",
